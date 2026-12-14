@@ -93,6 +93,12 @@ public class MedtrumPumpManager: DeviceManager {
         self.init(state: MedtrumPumpState(rawValue: rawState))
     }
 
+    /// SPORTMODE: built from another controller's export (see MedtrumPumpManager+DeviceHandoff).
+    public required convenience init?(adopting configuration: SharedPluginConfiguration, localState: [String: Any]?) {
+        guard let state = MedtrumPumpState.adopted(configuration, localState: localState) else { return nil }
+        self.init(state: state)
+    }
+
     public var isOnboarded: Bool {
         state.isOnboarded
     }

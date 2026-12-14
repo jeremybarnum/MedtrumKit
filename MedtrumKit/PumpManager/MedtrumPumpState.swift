@@ -58,6 +58,7 @@ public class MedtrumPumpState: RawRepresentable {
         sessionToken = rawValue["sessionToken"] as? Data ?? Data()
         backupSessionToken = rawValue["backupSessionToken"] as? Data ?? Data()
         patchId = rawValue["patchId"] as? Data ?? Data()
+        controlReleased = rawValue["controlReleased"] as? Bool ?? false // SPORTMODE
         peripheralIdentifier = (rawValue["peripheralIdentifier"] as? String).flatMap { UUID(uuidString: $0) }
         patchActivatedAt = rawValue["patchActivatedAt"] as? Date ?? nil
         deviceType = rawValue["deviceType"] as? UInt8 ?? 0
@@ -141,6 +142,7 @@ public class MedtrumPumpState: RawRepresentable {
         sessionToken = Data()
         backupSessionToken = Data()
         patchId = Data()
+        controlReleased = false // SPORTMODE
         peripheralIdentifier = nil
         patchActivatedAt = nil
         deviceType = 0
@@ -180,6 +182,7 @@ public class MedtrumPumpState: RawRepresentable {
         value["sessionToken"] = sessionToken
         value["backupSessionToken"] = backupSessionToken
         value["patchId"] = patchId
+        value["controlReleased"] = controlReleased // SPORTMODE
         value["peripheralIdentifier"] = peripheralIdentifier?.uuidString
         value["patchActivatedAt"] = patchActivatedAt
         value["patchGracePeriodFrom"] = patchGracePeriodFrom
@@ -234,6 +237,9 @@ public class MedtrumPumpState: RawRepresentable {
     public var sessionToken: Data
     public var backupSessionToken: Data
     public var patchId: Data
+
+    /// SPORTMODE: this controller has let the patch go to another (see MedtrumPumpManager+DeviceHandoff).
+    public var controlReleased: Bool
 
     /// The CoreBluetooth identifier of the pump base we are paired with - the base carries the
     /// radio, so this survives a patch change. iOS keeps it stable, which lets us get a
