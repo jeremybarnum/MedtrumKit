@@ -1179,6 +1179,7 @@ public extension MedtrumPumpManager {
         state.bolusDose = nil
         state.lastSync = Date.now
         notifyStateDidChange()
+        bluetooth.noteBolusEnded() // SPORTMODE
 
         pumpDelegate.notify { delegate in
             guard let delegate = delegate else {
@@ -1217,6 +1218,7 @@ public extension MedtrumPumpManager {
         state.lastSync = Date.now
         state.bolusDose = nil
         notifyStateDidChange()
+        bluetooth.noteBolusEnded() // SPORTMODE
 
         pumpDelegate.notify { delegate in
             guard let delegate = delegate else {

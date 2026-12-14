@@ -31,7 +31,9 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     // OmnipodKit does, instead of held: another controller can then reach the patch between the
     // watch's cycles (a take-back), and a suspended watch app is not sent status pushes, which the
     // watch counts against it. Each cycle comes with a sensor reading, which gives the app its run
-    // time; the idle check runs inside that time.
+    // time; the idle check runs inside that time. The link is held while a bolus is being given: the
+    // driver learns the bolus has finished only from the patch's messages on a live link (or, at the
+    // next connect, by assuming it finished and reporting uncertain delivery).
     #if os(watchOS)
         let connectsOnDemand = true
     #else
@@ -50,9 +52,18 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
         managerQueue.asyncAfter(deadline: .now() + Self.idleDisconnectSeconds) { [weak self] in
             guard let self, self.lastUse == at, self.writesInFlight == 0, self.attempt == nil,
                   let peripheral = self.peripheral, peripheral.state != .disconnected else { return }
+            guard self.pumpManager?.state.bolusDose == nil else {
+                self.logger.info("Idle, but a bolus is being given: holding the link until it ends")
+                return
+            }
             self.logger.info("Idle for \(Int(Self.idleDisconnectSeconds)) s: letting go of the link")
             self.manager.cancelPeripheralConnection(peripheral)
         }
+    }
+
+    /// SPORTMODE: a bolus has ended; on the watch the link may now be let go.
+    func noteBolusEnded() {
+        managerQueue.async { self.noteUse(0) }
     }
 
     // MUST NOT be called from within managerQueue - deadlock
