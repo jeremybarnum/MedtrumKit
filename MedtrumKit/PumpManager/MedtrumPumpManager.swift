@@ -52,6 +52,7 @@ public class MedtrumPumpManager: DeviceManager {
         self.bluetooth = bluetooth ?? BluetoothManager(knownPeripheralIdentifier: state.peripheralIdentifier)
         refreshLogDeviceIdentifier()
 
+        #if os(iOS)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(appMovedToBackground),
@@ -65,6 +66,7 @@ public class MedtrumPumpManager: DeviceManager {
             object: nil
         )
 
+        #endif
         self.bluetooth.pumpManager = self
         MedtrumLogger.pumpManager = self
     }
@@ -217,6 +219,7 @@ public class MedtrumPumpManager: DeviceManager {
         }
     }
 
+    #if os(iOS)
     private let backgroundTask = BackgroundTask()
     @objc func appMovedToBackground() {
         if state.useSilentTones {
@@ -228,6 +231,7 @@ public class MedtrumPumpManager: DeviceManager {
     @objc func appMovedToForeground() {
         backgroundTask.stopBackgroundTask()
     }
+    #endif
 }
 
 public extension MedtrumPumpManager {
