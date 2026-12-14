@@ -348,7 +348,10 @@ public extension MedtrumPumpManager {
                     fullSync: true
                 )
 
-                completion?(Date.now)
+                // The sync's pump events go to the delegate in order; the completion follows them, so
+                // the host has stored what was read before the caller acts on it (a loop cycle).
+                let syncedAt = Date.now
+                self.pumpDelegate.notify { _ in completion?(syncedAt) }
             }
         }
     }
