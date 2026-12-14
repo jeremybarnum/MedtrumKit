@@ -277,7 +277,8 @@ public extension MedtrumPumpManager {
               Date.now.timeIntervalSince(activatedAt) < .minutes(4)
         else {
             log.info("Skipping status update -> data is fresh or not active: \(Int(age)) sec")
-            completion?(nil)
+            // LoopKit: the date of the last sync with the pump; nil only if there has been none.
+            completion?(state.lastSync == Date.distantPast ? nil : state.lastSync)
             return
         }
 
