@@ -10,7 +10,7 @@ class PatchActivationViewModel: ObservableObject {
     }
 
     func activate() {
-        #if targetEnvironment(simulator)
+        #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             if let pumpManager = pumpManager {
                 // Add some mock data
                 pumpManager.state.patchId = Data([1, 2, 3, 4])

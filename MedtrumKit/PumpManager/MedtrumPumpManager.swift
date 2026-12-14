@@ -287,7 +287,7 @@ public extension MedtrumPumpManager {
     func syncPumpData(completion: ((Date?) -> Void)?) {
         log.info("Sync pump data")
 
-        #if targetEnvironment(simulator)
+        #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             pumpDelegate.notify { delegate in
                 self.state.reservoir = Double(Int.random(in: 10 ..< 200))
                 if self.state.initialReservoir == nil {
