@@ -27,6 +27,34 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     private var reconnectAttempts = 0
     private var reconnectTask: Task<Void, Never>?
 
+    // SPORTMODE: on the watch the link is made for each exchange and let go after a short idle, as
+    // OmnipodKit does, instead of held: another controller can then reach the patch between the
+    // watch's cycles (a take-back), and a suspended watch app is not sent status pushes, which the
+    // watch counts against it. Each cycle comes with a sensor reading, which gives the app its run
+    // time; the idle check runs inside that time.
+    #if os(watchOS)
+        let connectsOnDemand = true
+    #else
+        let connectsOnDemand = false
+    #endif
+    static let idleDisconnectSeconds: TimeInterval = 4
+    private var writesInFlight = 0 // managerQueue
+    private var lastUse = Date.distantPast // managerQueue
+
+    /// Must be called on `managerQueue`.
+    private func noteUse(_ change: Int) {
+        writesInFlight += change
+        lastUse = Date()
+        guard connectsOnDemand, writesInFlight == 0 else { return }
+        let at = lastUse
+        managerQueue.asyncAfter(deadline: .now() + Self.idleDisconnectSeconds) { [weak self] in
+            guard let self, self.lastUse == at, self.writesInFlight == 0, self.attempt == nil,
+                  let peripheral = self.peripheral, peripheral.state != .disconnected else { return }
+            self.logger.info("Idle for \(Int(Self.idleDisconnectSeconds)) s: letting go of the link")
+            self.manager.cancelPeripheralConnection(peripheral)
+        }
+    }
+
     // MUST NOT be called from within managerQueue - deadlock
     public var isConnected: Bool {
         managerQueue.sync { isConnectedOnQueue }
@@ -150,6 +178,7 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
             reconnectTask?.cancel()
             reconnectTask = nil
             rememberPeripheral()
+            noteUse(0) // SPORTMODE: a connect with nothing after it is let go too
         } else if case .bluetoothUnavailable = error {
             logger.info("Not scheduling a reconnect: waiting for Bluetooth to come back instead")
         } else {
@@ -173,6 +202,7 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     /// Must be called on `managerQueue`.
     private func scheduleReconnect() {
         guard pumpManager?.state.controlReleased != true else { return } // SPORTMODE
+        guard !connectsOnDemand else { return } // SPORTMODE: the next exchange connects
         // `ensureConnectedOnQueue` can retrieve the peripheral from stored identifier
         guard peripheral != nil || pumpManager?.state.peripheralIdentifier != nil else {
             // otherwise we would be retrying a scan, which doesn't work in the background
@@ -427,6 +457,8 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
             return .failure(error: .noManager)
         }
 
+        managerQueue.sync { noteUse(1) } // SPORTMODE
+        defer { managerQueue.async { self.noteUse(-1) } }
         return peripheralManager.writePacket(packet)
     }
 
