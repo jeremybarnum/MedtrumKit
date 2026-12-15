@@ -213,6 +213,7 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     /// Must be called on `managerQueue`.
     private func scheduleReconnect() {
         guard pumpManager?.state.controlReleased != true else { return } // SPORTMODE
+        guard pumpManager?.state.trust.detectedAt == nil else { return } // SPORTMODE: stopped for another controller
         guard !connectsOnDemand else { return } // SPORTMODE: the next exchange connects
         // `ensureConnectedOnQueue` can retrieve the peripheral from stored identifier
         guard peripheral != nil || pumpManager?.state.peripheralIdentifier != nil else {
@@ -287,8 +288,8 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
             return
         }
 
-        // SPORTMODE: another controller holds the patch
-        if pumpManager?.state.controlReleased == true {
+        // SPORTMODE: another controller holds the patch, or was found using it
+        if pumpManager?.state.controlReleased == true || pumpManager?.state.trust.detectedAt != nil {
             completion(.failedToConnectToDevice)
             return
         }
@@ -470,7 +471,9 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
 
         managerQueue.sync { noteUse(1) } // SPORTMODE
         defer { managerQueue.async { self.noteUse(-1) } }
-        return peripheralManager.writePacket(packet)
+        let result = peripheralManager.writePacket(packet)
+        if case let .success(answer) = result { pumpManager?.noteOwnCommand(packet, answer: answer) } // SPORTMODE
+        return result
     }
 
     /// SPORTMODE: drops the link and stops reconnecting; keeps the handle, unlike a forced disconnect.

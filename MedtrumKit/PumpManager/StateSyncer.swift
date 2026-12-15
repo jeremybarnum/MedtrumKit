@@ -156,6 +156,7 @@ enum StateSyncer {
                 state.patchId = patchId
             }
         }
+        pumpManager.noteContact(syncResponse) // SPORTMODE
 
         if let bolusProgress = syncResponse.bolus {
             pumpManager.updateBolusProgress(

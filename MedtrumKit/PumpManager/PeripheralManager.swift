@@ -145,6 +145,7 @@ extension PeripheralManager {
         guard let pumpManager else {
             return
         }
+        pumpManager.state.trust.linkChecked = false // SPORTMODE: a new link, not yet checked
 
         let token = !useBackupToken ? pumpManager.state.sessionToken : pumpManager.state.backupSessionToken
         let authData = writePacket(
@@ -192,6 +193,19 @@ extension PeripheralManager {
                 return
             }
 
+            // SPORTMODE: another controller's marks in the patch's history stop this one here,
+            // before anything is made of the status.
+            let refused = pumpManager?.refusesPatch(showing: syncResponse) { index in
+                guard let patchId = self.pumpManager?.state.patchId.toUInt64(),
+                      case let .success(data) = self.writePacket(GetRecordPacket(index: index, patchId: patchId)) else { return nil }
+                return data as? PatchRecord
+            }
+            if refused == true {
+                disconnectIfActive()
+                completion?(.failedToCompleteAuthorizationFlow(localizedError: MedtrumPumpManager.otherControllerMessage))
+                return
+            }
+
             parseStateUpdate(syncResponse, duringReconnect: true, fullSync: true)
             subscribe()
         }
@@ -229,6 +243,12 @@ extension PeripheralManager {
         }
 
         guard !isInvalidatedLocked else {
+            return
+        }
+
+        // SPORTMODE: on a shared patch, no status is taken from a link before its history is checked,
+        // nor from one the check refused.
+        guard pumpManager.state.trust.acceptsStatus else {
             return
         }
 
