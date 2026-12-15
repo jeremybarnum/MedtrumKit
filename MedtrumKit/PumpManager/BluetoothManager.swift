@@ -27,43 +27,25 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     private var reconnectAttempts = 0
     private var reconnectTask: Task<Void, Never>?
 
-    // SPORTMODE: on the watch the link is made for each exchange and let go after a short idle, as
-    // OmnipodKit does, instead of held: another controller can then reach the patch between the
-    // watch's cycles (a take-back), and a suspended watch app is not sent status pushes, which the
-    // watch counts against it. Each cycle comes with a sensor reading, which gives the app its run
-    // time; the idle check runs inside that time. The link is held while a bolus is being given: the
-    // driver learns the bolus has finished only from the patch's messages on a live link (or, at the
-    // next connect, by assuming it finished and reporting uncertain delivery).
-    #if os(watchOS)
-        let connectsOnDemand = true
-    #else
-        let connectsOnDemand = false
-    #endif
-    static let idleDisconnectSeconds: TimeInterval = 4
-    private var writesInFlight = 0 // managerQueue
-    private var lastUse = Date.distantPast // managerQueue
+    /// A controller built from another's settings connects for each exchange and lets go when it
+    /// ends, so the controller it shares the patch with can reach the patch in between. The link
+    /// stays up while a bolus is given: only a live link tells the driver the bolus has finished.
+    private var connectsPerExchange: Bool { pumpManager?.state.passedConfiguration == true }
+    private var exchangesInFlight = 0 // managerQueue
+    /// This side dropped the link and its disconnect has not arrived yet. managerQueue.
+    private var lettingGo = false
 
     /// Must be called on `managerQueue`.
-    private func noteUse(_ change: Int) {
-        writesInFlight += change
-        lastUse = Date()
-        guard connectsOnDemand, writesInFlight == 0 else { return }
-        let at = lastUse
-        managerQueue.asyncAfter(deadline: .now() + Self.idleDisconnectSeconds) { [weak self] in
-            guard let self, self.lastUse == at, self.writesInFlight == 0, self.attempt == nil,
-                  let peripheral = self.peripheral, peripheral.state != .disconnected else { return }
-            guard self.pumpManager?.state.bolusDose == nil else {
-                self.logger.info("Idle, but a bolus is being given: holding the link until it ends")
-                return
-            }
-            self.logger.info("Idle for \(Int(Self.idleDisconnectSeconds)) s: letting go of the link")
-            self.manager.cancelPeripheralConnection(peripheral)
-        }
+    private func letGoIfIdle() {
+        guard connectsPerExchange, exchangesInFlight == 0, attempt == nil, pumpManager?.state.bolusDose == nil,
+              let peripheral, peripheral.state != .disconnected else { return }
+        logger.info("Exchange done: letting go of the link")
+        lettingGo = true
+        manager.cancelPeripheralConnection(peripheral)
     }
 
-    /// SPORTMODE: a bolus has ended; on the watch the link may now be let go.
-    func noteBolusEnded() {
-        managerQueue.async { self.noteUse(0) }
+    func bolusEnded() {
+        managerQueue.async { self.letGoIfIdle() }
     }
 
     // MUST NOT be called from within managerQueue - deadlock
@@ -168,8 +150,15 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     /// sends three), and from managerQueue - which every caller of this is now on - it would
     /// deadlock outright, since that is the queue the response has to be delivered on.
     private func report(_ error: MedtrumConnectError?, to completion: @escaping (MedtrumConnectError?) -> Void) {
+        // A caller given the link does its exchange inside `completion`.
+        if error == nil { exchangesInFlight += 1 }
         DispatchQueue.global(qos: .userInitiated).async {
             completion(error)
+            guard error == nil else { return }
+            self.managerQueue.async {
+                self.exchangesInFlight -= 1
+                self.letGoIfIdle()
+            }
         }
     }
 
@@ -189,7 +178,6 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
             reconnectTask?.cancel()
             reconnectTask = nil
             rememberPeripheral()
-            noteUse(0) // SPORTMODE: a connect with nothing after it is let go too
         } else if case .bluetoothUnavailable = error {
             logger.info("Not scheduling a reconnect: waiting for Bluetooth to come back instead")
         } else {
@@ -212,9 +200,8 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
 
     /// Must be called on `managerQueue`.
     private func scheduleReconnect() {
-        guard pumpManager?.state.controlReleased != true else { return } // SPORTMODE
-        guard pumpManager?.state.trust.detectedAt == nil else { return } // SPORTMODE: stopped for another controller
-        guard !connectsOnDemand else { return } // SPORTMODE: the next exchange connects
+        // Not in control of the patch: nothing reconnects. Per exchange: the next exchange connects.
+        guard pumpManager?.notInControl == nil, !connectsPerExchange else { return }
         // `ensureConnectedOnQueue` can retrieve the peripheral from stored identifier
         guard peripheral != nil || pumpManager?.state.peripheralIdentifier != nil else {
             // otherwise we would be retrying a scan, which doesn't work in the background
@@ -288,9 +275,8 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
             return
         }
 
-        // SPORTMODE: another controller holds the patch, or was found using it
-        if pumpManager?.state.controlReleased == true || pumpManager?.state.trust.detectedAt != nil {
-            completion(.failedToConnectToDevice)
+        if let why = pumpManager?.notInControl {
+            completion(.notInControl(localizedError: why))
             return
         }
 
@@ -469,14 +455,16 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
             return .failure(error: .noManager)
         }
 
-        managerQueue.sync { noteUse(1) } // SPORTMODE
-        defer { managerQueue.async { self.noteUse(-1) } }
         let result = peripheralManager.writePacket(packet)
-        if case let .success(answer) = result { pumpManager?.noteOwnCommand(packet, answer: answer) } // SPORTMODE
+        if case let .success(answer) = result {
+            pumpManager?.noteOwnCommand(packet, answer: answer)
+        } else {
+            pumpManager?.noteOwnCommand(packet, answer: nil)
+        }
         return result
     }
 
-    /// SPORTMODE: drops the link and stops reconnecting; keeps the handle, unlike a forced disconnect.
+    /// Drops the link and stops reconnecting; keeps the handle, unlike a forced disconnect.
     func releaseLink() {
         managerQueue.async {
             self.reconnectTask?.cancel()
@@ -822,6 +810,13 @@ extension BluetoothManager {
         if let peripheralManager = peripheralManager {
             peripheralManager.cleanup()
             self.peripheralManager = nil
+        }
+
+        if lettingGo {
+            // The link this side let go of is down. An exchange that asked meanwhile gets its connect.
+            lettingGo = false
+            if attempt != nil { connect(peripheral: peripheral) }
+            return
         }
 
         if let attempt = attempt {

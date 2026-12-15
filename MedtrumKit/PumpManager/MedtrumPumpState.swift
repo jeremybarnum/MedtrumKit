@@ -58,8 +58,9 @@ public class MedtrumPumpState: RawRepresentable {
         sessionToken = rawValue["sessionToken"] as? Data ?? Data()
         backupSessionToken = rawValue["backupSessionToken"] as? Data ?? Data()
         patchId = rawValue["patchId"] as? Data ?? Data()
-        controlReleased = rawValue["controlReleased"] as? Bool ?? false // SPORTMODE
-        trust = PatchTrust(rawValue: rawValue["trust"] as? PatchTrust.RawValue ?? [:]) // SPORTMODE
+        controlReleased = rawValue["controlReleased"] as? Bool ?? false
+        passedConfiguration = rawValue["passedConfiguration"] as? Bool ?? false
+        trust = PatchTrust(rawValue: rawValue["trust"] as? PatchTrust.RawValue ?? [:])
         peripheralIdentifier = (rawValue["peripheralIdentifier"] as? String).flatMap { UUID(uuidString: $0) }
         patchActivatedAt = rawValue["patchActivatedAt"] as? Date ?? nil
         deviceType = rawValue["deviceType"] as? UInt8 ?? 0
@@ -143,7 +144,7 @@ public class MedtrumPumpState: RawRepresentable {
         sessionToken = Data()
         backupSessionToken = Data()
         patchId = Data()
-        controlReleased = false // SPORTMODE
+        controlReleased = false
         peripheralIdentifier = nil
         patchActivatedAt = nil
         deviceType = 0
@@ -183,8 +184,9 @@ public class MedtrumPumpState: RawRepresentable {
         value["sessionToken"] = sessionToken
         value["backupSessionToken"] = backupSessionToken
         value["patchId"] = patchId
-        value["controlReleased"] = controlReleased // SPORTMODE
-        value["trust"] = trust.rawValue // SPORTMODE
+        value["controlReleased"] = controlReleased
+        value["passedConfiguration"] = passedConfiguration
+        value["trust"] = trust.rawValue
         value["peripheralIdentifier"] = peripheralIdentifier?.uuidString
         value["patchActivatedAt"] = patchActivatedAt
         value["patchGracePeriodFrom"] = patchGracePeriodFrom
@@ -240,10 +242,13 @@ public class MedtrumPumpState: RawRepresentable {
     public var backupSessionToken: Data
     public var patchId: Data
 
-    /// SPORTMODE: this controller has let the patch go to another (see MedtrumPumpManager+DeviceHandoff).
+    /// This controller has let the patch go to another (MedtrumPumpManager+DeviceHandoff).
     public var controlReleased: Bool
 
-    /// SPORTMODE: what this controller knows of the patch's history (see MedtrumPumpManager+DeviceHandoff).
+    /// Built from another controller's export, not set up through this one's screens.
+    public var passedConfiguration = false
+
+    /// What this controller knows of the patch's history (MedtrumPumpManager+DeviceHandoff).
     var trust = PatchTrust()
 
     /// The CoreBluetooth identifier of the pump base we are paired with - the base carries the

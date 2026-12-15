@@ -93,7 +93,7 @@ public class MedtrumPumpManager: DeviceManager {
         self.init(state: MedtrumPumpState(rawValue: rawState))
     }
 
-    /// SPORTMODE: built from another controller's export (see MedtrumPumpManager+DeviceHandoff).
+    /// Built from another controller's export (MedtrumPumpManager+DeviceHandoff).
     public required convenience init?(adopting configuration: SharedPluginConfiguration, localState: [String: Any]?) {
         guard let state = MedtrumPumpState.adopted(configuration, localState: localState) else { return nil }
         self.init(state: state)
@@ -1182,7 +1182,7 @@ public extension MedtrumPumpManager {
         state.bolusDose = nil
         state.lastSync = Date.now
         notifyStateDidChange()
-        bluetooth.noteBolusEnded() // SPORTMODE
+        bluetooth.bolusEnded()
 
         pumpDelegate.notify { delegate in
             guard let delegate = delegate else {
@@ -1221,7 +1221,7 @@ public extension MedtrumPumpManager {
         state.lastSync = Date.now
         state.bolusDose = nil
         notifyStateDidChange()
-        bluetooth.noteBolusEnded() // SPORTMODE
+        bluetooth.bolusEnded()
 
         pumpDelegate.notify { delegate in
             guard let delegate = delegate else {

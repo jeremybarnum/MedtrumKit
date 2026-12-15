@@ -2,27 +2,22 @@
 //  MedtrumPumpManager+DeviceHandoff.swift
 //  MedtrumKit
 //
-//  Lending the patch to another controller (Sport Mode): export, adopt, release, take, report,
-//  and the delivered total both controllers audit against. Prototype for the Simulator rig.
+//  Sharing the patch with another controller: export, adopt, release, take, report, the delivered
+//  total both controllers audit against, and the check that tells when the other has used the patch.
 //
-//  A Medtrum patch knows no controller: whoever writes the base serial's key and a session token
-//  is let in. The export carries both, so the patch cannot tell the two controllers apart. What
-//  keeps one controller at a time is the host: the lender releases before the borrower takes.
-//
-//  A controller that was not told (the other started without it, or its stop is still on the way)
-//  learns from the patch's own history: the patch numbers every record it writes and says in each
-//  status which is the newest and which basal runs. At each connect this controller looks at what
-//  is new since its last contact; a bolus or a temp basal it did not order is another controller's
-//  (`PatchTrust`, "Another controller's marks" below), and it stops.
+//  A Medtrum patch does not tell controllers apart: the export carries the login, and whoever
+//  holds it is let in. The host keeps one controller at a time (one releases before the other
+//  takes). A controller that was not told learns from the patch's own history, read at each
+//  connect ("The other controller's marks", below).
 //
 
 import Foundation
 import LoopKit
 
 extension MedtrumPumpState {
-    /// What this controller keeps for itself: its CoreBluetooth handle for the base, and whether
-    /// it has let the patch go.
-    static let localKeys = ["peripheralIdentifier", "controlReleased", "trust"]
+    /// What this controller keeps for itself: its CoreBluetooth handle for the base, whether it has
+    /// let the patch go, how it was set up, and what it knows of the patch's history.
+    static let localKeys = ["peripheralIdentifier", "controlReleased", "passedConfiguration", "trust"]
 
     /// For another controller: the patch's facts and the means to log in, none of this
     /// controller's relationship to it. An in-flight bolus stays with this controller, which
@@ -48,9 +43,10 @@ extension MedtrumPumpState {
         guard !state.pumpSN.isEmpty else { return nil }
         state.peripheralIdentifier = handle(in: localState, forSerial: state.pumpSN)
         state.controlReleased = false
+        state.passedConfiguration = true
         state.isConnected = false
-        // The lender ran the patch until now: the first connect takes what it finds as known.
-        state.trust = PatchTrust(shared: true, expectsMarks: true)
+        // The exporter ran the patch until now: the first connect takes what it finds as known.
+        state.trust = PatchTrust(patchId: state.patchId, shared: true, expectsMarks: true)
         return state
     }
 
@@ -70,6 +66,7 @@ extension MedtrumPumpState {
 extension MedtrumPumpManager: PluginConfigurationSharing {
     public func exportConfiguration() -> SharedPluginConfiguration {
         // From here another controller may run this patch: its history is checked at each connect.
+        forgetAnotherPatch()
         if !state.trust.shared {
             state.trust.shared = true
             notifyStateDidChange()
@@ -100,27 +97,25 @@ extension MedtrumPumpManager: ExclusiveDeviceControl {
         state.controlReleased = true
         notifyStateDidChange()
         bluetooth.releaseLink()
-        logDeviceCommunication("[release] control released; the link is dropped and not reconnected", type: .connection)
+        log.info("[release] control released; the link is dropped and not reconnected")
     }
 
     /// Lifts a release and connects: by the handle when this controller has one, else by a scan
     /// for the base's serial (foreground only).
     public func takeControl() {
-        // After a release, or after a stop, another controller has run the patch and the host knows:
-        // the next connect takes what it finds as known.
-        if state.controlReleased || state.trust.detectedAt != nil {
-            if state.trust.detectedAt != nil {
-                trustLog.warning("[trust] taking control again after another controller was detected")
-            }
+        // After a release or a stop the other controller has run the patch, and the host knows: the
+        // next connect takes what it finds as known.
+        if let why = notInControl {
+            log.info("[take] taking control again (was: \(why))")
             state.trust.expectsMarks = true
             state.trust.detectedAt = nil
             state.controlReleased = false
             notifyStateDidChange()
         }
-        logDeviceCommunication("[take] connecting\(state.peripheralIdentifier == nil ? " (search)" : "")", type: .connection)
+        log.info("[take] connecting\(state.peripheralIdentifier == nil ? " (search)" : "")")
         syncPumpData { [weak self] synced in
             guard let self else { return }
-            self.logDeviceCommunication("[take] \(synced != nil ? "patch answered" : "no answer yet")", type: .connection)
+            log.info("[take] \(synced != nil ? "patch answered" : "no answer yet")")
             if synced != nil {
                 self.pumpDelegate.notify { delegate in
                     await delegate?.deviceManagerControlDidBecomeReady(self)
@@ -152,12 +147,12 @@ extension MedtrumPumpManager: ExclusiveDeviceControl {
     public func syncDeviceState(from report: DeviceStateReport) async {
         guard state.controlReleased, report.managerIdentifier == pluginIdentifier else { return }
         guard let raw = report.state["patch"] as? [String: Any] else {
-            logDeviceCommunication("[release] the other controller reports no patch; this copy is kept", type: .connection)
+            log.info("[release] the other controller reports no patch; this copy is kept")
             return
         }
         let reported = MedtrumPumpState(rawValue: raw)
         guard reported.patchId == state.patchId, reported.pumpSN == state.pumpSN else {
-            logDeviceCommunication("[release] the other controller reports a different patch; this copy is kept", type: .connection)
+            log.info("[release] the other controller reports a different patch; this copy is kept")
             return
         }
         state.pumpState = reported.pumpState
@@ -170,7 +165,7 @@ extension MedtrumPumpManager: ExclusiveDeviceControl {
         state.basalDose = reported.basalDose
         state.bolusDose = nil
         notifyStateDidChange()
-        logDeviceCommunication("[release] patch state brought up to date from the other controller's report", type: .connection)
+        log.info("[release] patch state brought up to date from the other controller's report")
     }
 }
 
@@ -200,51 +195,53 @@ extension MedtrumPumpManager: PumpDeliveryOdometer {
     }
 }
 
-// MARK: - Another controller's marks
+// MARK: - The other controller's marks
 
-private let trustLog = MedtrumLogger(category: "PatchTrust")
+private let log = MedtrumLogger(category: "DeviceHandoff")
 
 /// What this controller knows of the patch's history, kept to tell at the next connect whether
 /// another controller has commanded the patch since. Local: never exported.
 ///
-/// While this controller is connected nobody else is (the patch takes one connection), so all it
-/// sees then is its own doing or the patch's. Another controller can act only between connections,
-/// and what it does stays in the patch: a record per bolus and per basal segment, numbered, and the
-/// running basal in every status. Times are the patch's own, so no two clocks are compared.
+/// Another controller can act only while this one is not connected, and what it does stays in the
+/// patch: a numbered record per bolus and per basal segment, and the running basal in every status.
+/// Times are the patch's own, so no two clocks are compared.
 struct PatchTrust: RawRepresentable {
     typealias RawValue = [String: Any]
 
     /// A basal segment this controller set or saw begin, by the patch's start time. `minutes` is
-    /// set for a temp basal of its own that it has not seen end: one the patch's history shows
-    /// ended sooner was ended by another controller.
+    /// set for a temp basal of its own that it has not seen end.
     struct Segment {
         let start: Date
         var minutes: Double?
     }
 
-    /// A copy of this patch's login was handed out or adopted: another controller may run it.
-    /// Only then does anything here stop this controller.
+    /// The patch this is about. A new patch has a new login, which nobody else holds.
+    var patchId = Data()
+    /// The login was exported or adopted: another controller may run the patch. Only then does
+    /// anything here stop this controller.
     var shared = false
-    /// A take or an adopt: another controller ran the patch and the host knows. The next connect
-    /// takes what it finds as known.
+    /// A take or an adopt: the next connect takes what it finds as known.
     var expectsMarks = false
     /// When this controller found another's marks and stopped. Cleared by `takeControl()`.
     var detectedAt: Date?
     /// The newest record this controller has accounted for.
     var storageSequence: Int?
     var segments: [Segment] = []
-    /// This link has passed the check. Until then, on a shared patch, no status is taken from it:
-    /// the patch pushes its status from the moment the link is up, before the check has looked.
-    /// Not saved: each link starts unchecked.
-    var linkChecked = false
-    var acceptsStatus: Bool { !shared || linkChecked }
+    /// A bolus of this controller's whose record it has not accounted for: its units, and the
+    /// newest record when it was sent.
+    var ownBolus: (units: Double, after: Int)?
+    /// A basal command of this controller's went unanswered: the patch may have taken it, so the
+    /// next connect does not count an unknown temp basal against another controller.
+    var unansweredBasal = false
 
-    init(shared: Bool = false, expectsMarks: Bool = false) {
+    init(patchId: Data = Data(), shared: Bool = false, expectsMarks: Bool = false) {
+        self.patchId = patchId
         self.shared = shared
         self.expectsMarks = expectsMarks
     }
 
     init(rawValue: RawValue) {
+        patchId = rawValue["patchId"] as? Data ?? Data()
         shared = rawValue["shared"] as? Bool ?? false
         expectsMarks = rawValue["expectsMarks"] as? Bool ?? false
         detectedAt = rawValue["detectedAt"] as? Date
@@ -252,10 +249,15 @@ struct PatchTrust: RawRepresentable {
         segments = (rawValue["segments"] as? [[String: Any]] ?? []).compactMap { raw in
             (raw["start"] as? Date).map { Segment(start: $0, minutes: raw["minutes"] as? Double) }
         }
+        if let units = rawValue["ownBolusUnits"] as? Double, let after = rawValue["ownBolusAfter"] as? Int {
+            ownBolus = (units, after)
+        }
+        unansweredBasal = rawValue["unansweredBasal"] as? Bool ?? false
     }
 
     var rawValue: RawValue {
-        var raw: RawValue = ["shared": shared, "expectsMarks": expectsMarks]
+        var raw: RawValue = ["patchId": patchId, "shared": shared, "expectsMarks": expectsMarks,
+                             "unansweredBasal": unansweredBasal]
         raw["detectedAt"] = detectedAt
         raw["storageSequence"] = storageSequence
         raw["segments"] = segments.map { segment -> [String: Any] in
@@ -263,6 +265,8 @@ struct PatchTrust: RawRepresentable {
             raw["minutes"] = segment.minutes
             return raw
         }
+        raw["ownBolusUnits"] = ownBolus?.units
+        raw["ownBolusAfter"] = ownBolus?.after
         return raw
     }
 
@@ -283,7 +287,7 @@ struct PatchTrust: RawRepresentable {
     }
 }
 
-/// One entry of the patch's history, as far as this check reads it.
+/// One entry of the patch's history, as far as the check reads it.
 enum PatchRecord {
     case bolus(start: Date, requested: Double)
     case basal(start: Date, end: Date, type: BasalType, endReason: UInt8)
@@ -311,7 +315,7 @@ class GetRecordPacket: MedtrumBasePacket, MedtrumBasePacketProtocol {
     }
 
     func parseResponse() -> PatchRecord {
-        // The record follows the answer's header: marker, type at 2, serial, patch, number, then the body at 12.
+        // After the answer's header: marker, type at 2, serial, patch, number, then the body at 12.
         let record = 6, body = record + 12
         switch totalData[record + 2] {
         case 1 where totalData.count >= body + 12:
@@ -333,92 +337,116 @@ private extension BasalType {
 }
 
 extension MedtrumPumpManager {
-    static let otherControllerMessage = "Another controller has used the patch"
     /// How many of the newest records one connect reads at most.
     static let recordsReadAtConnect = 30
     /// A temp basal of this controller's that ended this much before its time was ended by a command.
     static let tempBasalEndedEarlyBy: TimeInterval = 90
 
-    /// A status read on a live link: all it shows is this controller's doing or the patch's own.
+    /// Why this controller may not use the patch now; nil when it may.
+    var notInControl: String? {
+        if state.trust.detectedAt != nil {
+            return String(localized: "Another controller has used the patch", comment: "MedtrumError: the patch's history shows another controller's commands")
+        }
+        if state.controlReleased {
+            return String(localized: "The patch is with another controller", comment: "MedtrumError: this controller has let the patch go")
+        }
+        return nil
+    }
+
+    /// What is known is about one patch: for a new one it starts empty.
+    private func forgetAnotherPatch() {
+        if state.trust.patchId != state.patchId { state.trust = PatchTrust(patchId: state.patchId) }
+    }
+
+    /// A status taken on a checked link: all it shows is this controller's doing or the patch's own.
     func noteContact(_ status: SynchronizePacketResponse) {
-        guard state.trust.acceptsStatus else { return }
-        if let storage = status.storage { state.trust.storageSequence = Int(storage.sequence) }
+        forgetAnotherPatch()
+        if let storage = status.storage {
+            let newest = Int(storage.sequence)
+            state.trust.storageSequence = newest
+            // Its bolus is over and a record has been written since it was sent.
+            if let own = state.trust.ownBolus, state.bolusDose == nil, newest > own.after { state.trust.ownBolus = nil }
+        }
         if let basal = status.basal { state.trust.began(basal.startTime, minutes: nil) }
     }
 
-    /// The patch's answer to a basal command of this controller's names the segment it began.
-    func noteOwnCommand(_ packet: Any, answer: Any) {
-        switch answer {
-        case let answer as SetTempBasalResponse:
-            state.trust.began(answer.basalStartTime, minutes: (packet as? SetTempBasalPacket).map { $0.duration / 60 })
-        case let answer as CancelTempBasalPacketResponse:
+    /// What a command of this controller's leaves in the patch's history: the basal segment the
+    /// answer names, or its bolus. With no answer the patch may still have taken the command.
+    func noteOwnCommand(_ packet: Any, answer: Any?) {
+        switch (packet, answer) {
+        case let (packet as SetTempBasalPacket, answer as SetTempBasalResponse):
+            state.trust.began(answer.basalStartTime, minutes: packet.duration / 60)
+        case let (_, answer as CancelTempBasalPacketResponse):
             state.trust.began(answer.basalStartTime, minutes: nil)
-        case let answer as SetBasalProfilePacketResponse:
+        case let (_, answer as SetBasalProfilePacketResponse):
             state.trust.began(answer.basalStartTime, minutes: nil)
+        case let (packet as SetBolusPacket, _):
+            state.trust.ownBolus = (packet.bolusAmount, state.trust.storageSequence ?? 0)
+        case (is SetTempBasalPacket, nil), (is CancelTempBasalPacket, nil), (is SetBasalProfilePacket, nil):
+            state.trust.unansweredBasal = true
         default:
             break
         }
     }
 
-    /// At a connect, before anything else is made of the patch's status: has another controller
-    /// commanded the patch since this one's last contact? Then this controller stops: the connect is
-    /// refused, nothing more is sent, and the host reads `otherControllerDetectedAt`. `record` reads
-    /// one record of the patch's history, nil when it cannot be read.
-    func refusesPatch(showing status: SynchronizePacketResponse, record: (Int) -> PatchRecord?) -> Bool {
-        guard state.trust.detectedAt == nil else { return true }
+    /// At a connect, before anything is made of the patch's status: may this controller go on?
+    /// On a shared patch it may not when the history shows a command it did not send (it then
+    /// stops until `takeControl()`, and the host reads `otherControllerDetectedAt`), nor when the
+    /// status cannot be read. `record` reads one record of the history, nil when it cannot.
+    func historyCheck(of status: SynchronizePacketResponse, record: (Int) -> PatchRecord?) -> MedtrumConnectError? {
+        forgetAnotherPatch()
+        if let why = notInControl { return .notInControl(localizedError: why) }
+        guard state.trust.shared else { return nil }
         let status = status.validated(expectedPatchId: state.patchId.toUInt64())
-        let newest = status.storage.map { Int($0.sequence) }
-        trustLog.info("[trust] connect: shared \(state.trust.shared), expects marks \(state.trust.expectsMarks), "
-            + "records seen \(state.trust.storageSequence.map(String.init) ?? "none"), newest \(newest.map(String.init) ?? "none"), "
-            + "basal type \(status.basal.map { String($0.type.rawValue) } ?? "none") from \(status.basal.map { "\($0.startTime)" } ?? "-") "
-            + "(\(status.basal.flatMap { state.trust.knows($0.startTime) } != nil ? "known" : "not known")), "
-            + "known starts \(state.trust.segments.map { "\($0.start)" }.joined(separator: ", ")), invalid \(status.invalidPayload)")
-        guard state.trust.shared, !status.invalidPayload else {
-            state.trust.linkChecked = true
-            return false
+        guard !status.invalidPayload else {
+            return .failedToCompleteAuthorizationFlow(localizedError: "the status of a shared patch could not be read")
         }
+        let newest = status.storage.map { Int($0.sequence) }
         if state.trust.expectsMarks {
             state.trust.expectsMarks = false
             state.trust.segments = []
             state.trust.storageSequence = newest
-            state.trust.linkChecked = true
-            return false
+            state.trust.ownBolus = nil
+            state.trust.unansweredBasal = false
+            return nil
         }
         guard let evidence = otherControllerEvidence(in: status, newest: newest, record: record) else {
-            state.trust.linkChecked = true
-            return false
+            state.trust.unansweredBasal = false
+            return nil
         }
         state.trust.detectedAt = Date()
-        trustLog.warning("[trust] another controller has used the patch: \(evidence). Nothing is sent until control is taken again")
+        log.warning("[trust] another controller has used the patch: \(evidence). Nothing is sent until control is taken again")
         notifyStateDidChange()
-        return true
+        return notInControl.map { .notInControl(localizedError: $0) }
     }
 
     private func otherControllerEvidence(in status: SynchronizePacketResponse, newest: Int?, record: (Int) -> PatchRecord?) -> String? {
-        if let bolus = status.bolus, !bolus.completed, state.bolusDose == nil {
+        if let bolus = status.bolus, !bolus.completed, state.trust.ownBolus == nil {
             return "a bolus is being given that this controller did not send"
         }
-        if let basal = status.basal, basal.type.isTemp, state.trust.knows(basal.startTime) == nil {
+        // A temp basal this controller does not know is another's, unless a basal command of its
+        // own went unanswered.
+        let ownUnknown = state.trust.unansweredBasal
+        if let basal = status.basal, basal.type.isTemp, state.trust.knows(basal.startTime) == nil, !ownUnknown {
             return String(format: "a temp basal of %.2f U/hr is running that this controller did not set", basal.rate)
         }
         // No record accounted for yet: this connect is the first look at the history.
         guard let seen = state.trust.storageSequence, let newest, newest > seen else { return nil }
-        var ownBolus = state.bolusDose?.value
         for index in max(seen + 1, newest - Self.recordsReadAtConnect + 1) ... newest {
             switch record(index) {
             case let .bolus(_, requested):
-                // One bolus of this controller's own may have ended while it was away.
-                if let own = ownBolus, abs(own - requested) < 0.025 {
-                    ownBolus = nil
-                } else {
+                // Its own bolus may have ended while it was away.
+                guard let own = state.trust.ownBolus, abs(own.units - requested) < 0.025 else {
                     return String(format: "record %d is a bolus of %.2f U this controller did not send", index, requested)
                 }
+                state.trust.ownBolus = nil
             case let .basal(start, end, type, endReason) where type.isTemp:
                 guard let known = state.trust.knows(start) else {
+                    if ownUnknown { continue }
                     return "record \(index) is a temp basal this controller did not set"
                 }
                 // Reason 0: it ran out, or a command ended it. The patch's own stops say otherwise.
-                if let minutes = known.minutes, endReason == 0,
+                if let minutes = known.minutes, endReason == 0, !ownUnknown,
                    end.timeIntervalSince(start) < minutes * 60 - Self.tempBasalEndedEarlyBy {
                     return String(format: "record %d shows this controller's temp basal ended after %.0f of %.0f min, by a command it did not send",
                                   index, end.timeIntervalSince(start) / 60, minutes)

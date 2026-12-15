@@ -26,6 +26,8 @@ class PeripheralManager: NSObject {
     private var writeResponse: MedtrumWriteResult<Any>?
     private var isInvalidated = false
     private var isReadyStorage = false
+    /// The patch's history has been checked on this link (MedtrumPumpManager+DeviceHandoff).
+    private var isHistoryCheckedStorage = false
     /* end */
 
     private let semaphore = DispatchSemaphore(value: 1)
@@ -72,6 +74,19 @@ class PeripheralManager: NSObject {
         stateLock.lock()
         defer { stateLock.unlock() }
         return isReadyStorage
+    }
+
+    private var isHistoryChecked: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return isHistoryCheckedStorage
+        }
+        set {
+            stateLock.lock()
+            isHistoryCheckedStorage = newValue
+            stateLock.unlock()
+        }
     }
 
     private var isInvalidatedLocked: Bool {
@@ -145,7 +160,6 @@ extension PeripheralManager {
         guard let pumpManager else {
             return
         }
-        pumpManager.state.trust.linkChecked = false // SPORTMODE: a new link, not yet checked
 
         let token = !useBackupToken ? pumpManager.state.sessionToken : pumpManager.state.backupSessionToken
         let authData = writePacket(
@@ -193,18 +207,18 @@ extension PeripheralManager {
                 return
             }
 
-            // SPORTMODE: another controller's marks in the patch's history stop this one here,
-            // before anything is made of the status.
-            let refused = pumpManager?.refusesPatch(showing: syncResponse) { index in
+            // On a shared patch, another controller's marks in its history end the connect here.
+            let refusal = pumpManager?.historyCheck(of: syncResponse) { index in
                 guard let patchId = self.pumpManager?.state.patchId.toUInt64(),
                       case let .success(data) = self.writePacket(GetRecordPacket(index: index, patchId: patchId)) else { return nil }
                 return data as? PatchRecord
             }
-            if refused == true {
+            if let refusal {
                 disconnectIfActive()
-                completion?(.failedToCompleteAuthorizationFlow(localizedError: MedtrumPumpManager.otherControllerMessage))
+                completion?(refusal)
                 return
             }
+            isHistoryChecked = true
 
             parseStateUpdate(syncResponse, duringReconnect: true, fullSync: true)
             subscribe()
@@ -246,9 +260,9 @@ extension PeripheralManager {
             return
         }
 
-        // SPORTMODE: on a shared patch, no status is taken from a link before its history is checked,
-        // nor from one the check refused.
-        guard pumpManager.state.trust.acceptsStatus else {
+        // A shared patch pushes its status from the moment the link is up: none is taken before
+        // the history check has passed this link.
+        guard isHistoryChecked || !pumpManager.state.trust.shared else {
             return
         }
 
