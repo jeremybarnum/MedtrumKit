@@ -114,6 +114,19 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
             scanCompletion = nil
         }
 
+        // Every link this side asks for starts here, whoever asks: while another controller has the
+        // patch, none is opened, and one the system restored already up is let go.
+        if let why = pumpManager?.notInControl {
+            logger.info("Not connecting: \(why)")
+            if peripheral.state != .disconnected {
+                manager.cancelPeripheralConnection(peripheral)
+            }
+            if let attempt {
+                finish(attempt, .notInControl(localizedError: why))
+            }
+            return
+        }
+
         // cancelling a pending connect does not always produce a didDisconnect
         forcedDisconnect = false
 
