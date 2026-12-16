@@ -214,8 +214,7 @@ extension PeripheralManager {
                 return data as? PatchRecord
             }
             if let refusal {
-                disconnectIfActive()
-                completion?(refusal)
+                failConnect(refusal)
                 return
             }
             isHistoryChecked = true
