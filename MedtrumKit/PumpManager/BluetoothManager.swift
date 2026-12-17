@@ -14,7 +14,7 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     let logger = MedtrumLogger(category: "BluetoothManager")
 
     var manager: CBCentralManager!
-    let managerQueue = DispatchQueue(label: "com.nightscout.MedtrumKit.bluetoothManagerQueue", qos: .unspecified)
+    let managerQueue: DispatchQueue
 
     private var peripheral: CBPeripheral?
     private var peripheralManager: PeripheralManager?
@@ -76,15 +76,34 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
 
     init(knownPeripheralIdentifier: UUID?, restoresState: Bool = true) {
         identifierAtLaunch = knownPeripheralIdentifier
+        managerQueue = restoresState
+            ? MedtrumCentral.shared.queue
+            : DispatchQueue(label: "com.nightscout.MedtrumKit.bluetoothManagerQueue", qos: .unspecified)
 
         super.init()
 
-        let options: [String: Any] = restoresState
-            ? [CBCentralManagerOptionRestoreIdentifierKey: "com.nightscout.MedtrumKit.bluetoothManager"]
-            : [:]
         managerQueue.sync {
-            self.manager = CBCentralManager(delegate: self, queue: managerQueue, options: options)
+            self.manager = restoresState
+                ? MedtrumCentral.shared.attach(self)
+                : CBCentralManager(delegate: self, queue: managerQueue, options: [:])
         }
+    }
+
+    /// A newer driver in this app has the central now (`MedtrumCentral`), so this one hears none of
+    /// its events from here. It drops what it holds about the link, without touching the central the
+    /// newer driver uses. Must be called on `managerQueue`.
+    func centralTaken() {
+        logger.info("A newer driver has the Bluetooth central: dropping the older driver's link state")
+        scanCompletion = nil
+        peripheralManager?.cleanup()
+        peripheralManager = nil
+        peripheral = nil
+        if let attempt {
+            finish(attempt, .failedToConnectToDevice)
+        }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectAttempts = 0
     }
 
     private func startScan(_ completion: @escaping (_ result: MedtrumScanResult) -> Void) {
@@ -865,5 +884,73 @@ extension BluetoothManager {
         if let attempt = attempt {
             finish(attempt, .failedToConnectToDevice)
         }
+    }
+}
+
+/// The app's one Bluetooth central for Medtrum patches. A central made with a restoration identifier
+/// belongs to the app while it runs, and a second one made with the same identifier never powers on:
+/// its state stays unsupported. On the watch a driver is built for each loan of the patch, so every
+/// driver attaches to this one central, which passes its events to the driver attached last.
+final class MedtrumCentral: NSObject, CBCentralManagerDelegate {
+    static let shared = MedtrumCentral()
+
+    let queue = DispatchQueue(label: "com.nightscout.MedtrumKit.bluetoothManagerQueue", qos: .unspecified)
+    private var central: CBCentralManager? // queue
+    private weak var driver: BluetoothManager? // queue
+
+    /// Must be called on `queue`. The central is made at the first attach, after `driver` is set, so
+    /// a restoration at launch reaches that driver.
+    func attach(_ newDriver: BluetoothManager) -> CBCentralManager {
+        if let previous = driver, previous !== newDriver {
+            previous.centralTaken()
+        }
+        driver = newDriver
+
+        if let central {
+            // A central reports its state once, when it is made. A driver attached later gets that
+            // report too, as it would from a central of its own.
+            queue.async { [weak self, weak newDriver] in
+                guard let newDriver, self?.driver === newDriver else { return }
+                newDriver.centralManagerDidUpdateState(central)
+            }
+            return central
+        }
+
+        let central = CBCentralManager(
+            delegate: self,
+            queue: queue,
+            options: [CBCentralManagerOptionRestoreIdentifierKey: "com.nightscout.MedtrumKit.bluetoothManager"]
+        )
+        self.central = central
+        return central
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        driver?.centralManagerDidUpdateState(central)
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        driver?.centralManager(central, willRestoreState: dict)
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi: NSNumber
+    ) {
+        driver?.centralManager(central, didDiscover: peripheral, advertisementData: advertisementData, rssi: rssi)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        driver?.centralManager(central, didConnect: peripheral)
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        driver?.centralManager(central, didDisconnectPeripheral: peripheral, error: error)
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        driver?.centralManager(central, didFailToConnect: peripheral, error: error)
     }
 }
