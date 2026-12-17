@@ -74,17 +74,17 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     /// change it; `pumpManager` is the authority everywhere else.
     private let identifierAtLaunch: UUID?
 
-    init(knownPeripheralIdentifier: UUID?, restoresState: Bool = true) {
+    init(knownPeripheralIdentifier: UUID?, restoresState: Bool = true, central: MedtrumCentral = .shared) {
         identifierAtLaunch = knownPeripheralIdentifier
         managerQueue = restoresState
-            ? MedtrumCentral.shared.queue
+            ? central.queue
             : DispatchQueue(label: "com.nightscout.MedtrumKit.bluetoothManagerQueue", qos: .unspecified)
 
         super.init()
 
         managerQueue.sync {
             self.manager = restoresState
-                ? MedtrumCentral.shared.attach(self)
+                ? central.attach(self)
                 : CBCentralManager(delegate: self, queue: managerQueue, options: [:])
         }
     }
@@ -888,12 +888,15 @@ extension BluetoothManager {
 }
 
 /// The app's one Bluetooth central for Medtrum patches. A central made with a restoration identifier
-/// belongs to the app while it runs, and a second one made with the same identifier never powers on:
-/// its state stays unsupported. On the watch a driver is built for each loan of the patch, so every
-/// driver attaches to this one central, which passes its events to the driver attached last.
+/// holds it while that central lives, and a second one made with the same identifier meanwhile never
+/// powers on: its state stays unsupported. On the watch a driver is built for each loan of the patch,
+/// and an older driver can outlive its loan, so every driver attaches to this one central, which passes
+/// its events to the driver attached last.
 final class MedtrumCentral: NSObject, CBCentralManagerDelegate {
-    static let shared = MedtrumCentral()
+    static let shared = MedtrumCentral(restoreIdentifier: "com.nightscout.MedtrumKit.bluetoothManager")
 
+    /// Nil only in tests: a test bundle has no app, so no Bluetooth background mode to restore into.
+    private let restoreIdentifier: String?
     let queue = DispatchQueue(label: "com.nightscout.MedtrumKit.bluetoothManagerQueue", qos: .unspecified)
     private var central: CBCentralManager? // queue
     private weak var driver: BluetoothManager? // queue
@@ -919,10 +922,14 @@ final class MedtrumCentral: NSObject, CBCentralManagerDelegate {
         let central = CBCentralManager(
             delegate: self,
             queue: queue,
-            options: [CBCentralManagerOptionRestoreIdentifierKey: "com.nightscout.MedtrumKit.bluetoothManager"]
+            options: restoreIdentifier.map { [CBCentralManagerOptionRestoreIdentifierKey: $0] } ?? [:]
         )
         self.central = central
         return central
+    }
+
+    init(restoreIdentifier: String?) {
+        self.restoreIdentifier = restoreIdentifier
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
