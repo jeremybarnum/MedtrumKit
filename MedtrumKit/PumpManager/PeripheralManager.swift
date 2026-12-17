@@ -26,6 +26,8 @@ class PeripheralManager: NSObject {
     private var writeResponse: MedtrumWriteResult<Any>?
     private var isInvalidated = false
     private var isReadyStorage = false
+    /// The patch's history has been checked on this link (MedtrumPumpManager+DeviceHandoff).
+    private var isHistoryCheckedStorage = false
     /* end */
 
     private let semaphore = DispatchSemaphore(value: 1)
@@ -72,6 +74,19 @@ class PeripheralManager: NSObject {
         stateLock.lock()
         defer { stateLock.unlock() }
         return isReadyStorage
+    }
+
+    private var isHistoryChecked: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return isHistoryCheckedStorage
+        }
+        set {
+            stateLock.lock()
+            isHistoryCheckedStorage = newValue
+            stateLock.unlock()
+        }
     }
 
     private var isInvalidatedLocked: Bool {
@@ -192,6 +207,18 @@ extension PeripheralManager {
                 return
             }
 
+            // On a shared patch, another controller's marks in its history end the connect here.
+            let refusal = pumpManager?.historyCheck(of: syncResponse) { index in
+                guard let patchId = self.pumpManager?.state.patchId.toUInt64(),
+                      case let .success(data) = self.writePacket(GetRecordPacket(index: index, patchId: patchId)) else { return nil }
+                return data as? PatchRecord
+            }
+            if let refusal {
+                failConnect(refusal)
+                return
+            }
+            isHistoryChecked = true
+
             parseStateUpdate(syncResponse, duringReconnect: true, fullSync: true)
             subscribe()
         }
@@ -229,6 +256,12 @@ extension PeripheralManager {
         }
 
         guard !isInvalidatedLocked else {
+            return
+        }
+
+        // A shared patch pushes its status from the moment the link is up: none is taken before
+        // the history check has passed this link.
+        guard isHistoryChecked || !pumpManager.state.trust.shared else {
             return
         }
 

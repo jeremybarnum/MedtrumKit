@@ -81,7 +81,7 @@ class PatchPrimingViewModel: ObservableObject {
             return .failed(message: primingError)
         }
 
-        #if targetEnvironment(simulator)
+        #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             return .readyToPrime
         #else
             if isConnecting {
@@ -97,7 +97,7 @@ class PatchPrimingViewModel: ObservableObject {
     }
 
     var canStartPriming: Bool {
-        #if targetEnvironment(simulator)
+        #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             return !isPriming
         #else
             return !isPriming && isConnected && patchState == .filled
@@ -129,7 +129,7 @@ class PatchPrimingViewModel: ObservableObject {
     }
 
     func connect() {
-        #if targetEnvironment(simulator)
+        #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             isConnected = true
         #else
             guard let pumpManager = self.pumpManager, !isConnecting, !isPriming else {
@@ -164,7 +164,7 @@ class PatchPrimingViewModel: ObservableObject {
     }
 
     func startPrime() {
-        #if targetEnvironment(simulator)
+        #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             pumpManager?.state.sessionToken = Crypto.genSessionToken()
             pumpManager?.state.pumpState = .primed
             pumpManager?.notifyStateDidChange()
@@ -220,7 +220,7 @@ extension PatchPrimingViewModel: PumpManagerStatusObserver {
         didUpdate _: LoopKit.PumpManagerStatus,
         oldStatus _: LoopKit.PumpManagerStatus
     ) {
-        #if targetEnvironment(simulator)
+        #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             DispatchQueue.main.async {
                 self.isPriming = false
             }

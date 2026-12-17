@@ -39,7 +39,7 @@ class DeactivatePatchViewModel: ObservableObject {
     }
 
     func deactivate() {
-        #if targetEnvironment(simulator)
+        #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             AuthorizeBiometrics.authenticate { success in
                 DispatchQueue.main.async {
                     guard success else {

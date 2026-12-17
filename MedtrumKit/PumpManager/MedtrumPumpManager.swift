@@ -52,6 +52,7 @@ public class MedtrumPumpManager: DeviceManager {
         self.bluetooth = bluetooth ?? BluetoothManager(knownPeripheralIdentifier: state.peripheralIdentifier)
         refreshLogDeviceIdentifier()
 
+        #if os(iOS)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(appMovedToBackground),
@@ -65,6 +66,7 @@ public class MedtrumPumpManager: DeviceManager {
             object: nil
         )
 
+        #endif
         self.bluetooth.pumpManager = self
         MedtrumLogger.pumpManager = self
     }
@@ -89,6 +91,12 @@ public class MedtrumPumpManager: DeviceManager {
 
     public required convenience init?(rawState: RawStateValue) {
         self.init(state: MedtrumPumpState(rawValue: rawState))
+    }
+
+    /// Built from another controller's export (MedtrumPumpManager+DeviceHandoff).
+    public required convenience init?(adopting configuration: SharedPluginConfiguration, localState: [String: Any]?) {
+        guard let state = MedtrumPumpState.adopted(configuration, localState: localState) else { return nil }
+        self.init(state: state)
     }
 
     public var isOnboarded: Bool {
@@ -217,6 +225,7 @@ public class MedtrumPumpManager: DeviceManager {
         }
     }
 
+    #if os(iOS)
     private let backgroundTask = BackgroundTask()
     @objc func appMovedToBackground() {
         if state.useSilentTones {
@@ -228,6 +237,7 @@ public class MedtrumPumpManager: DeviceManager {
     @objc func appMovedToForeground() {
         backgroundTask.stopBackgroundTask()
     }
+    #endif
 }
 
 public extension MedtrumPumpManager {
@@ -267,7 +277,8 @@ public extension MedtrumPumpManager {
               Date.now.timeIntervalSince(activatedAt) < .minutes(4)
         else {
             log.info("Skipping status update -> data is fresh or not active: \(Int(age)) sec")
-            completion?(nil)
+            // LoopKit: the date of the last sync with the pump; nil only if there has been none.
+            completion?(state.lastSync == Date.distantPast ? nil : state.lastSync)
             return
         }
 
@@ -283,7 +294,7 @@ public extension MedtrumPumpManager {
     func syncPumpData(completion: ((Date?) -> Void)?) {
         log.info("Sync pump data")
 
-        #if targetEnvironment(simulator)
+        #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             pumpDelegate.notify { delegate in
                 self.state.reservoir = Double(Int.random(in: 10 ..< 200))
                 if self.state.initialReservoir == nil {
@@ -337,7 +348,10 @@ public extension MedtrumPumpManager {
                     fullSync: true
                 )
 
-                completion?(Date.now)
+                // The sync's pump events go to the delegate in order; the completion follows them, so
+                // the host has stored what was read before the caller acts on it (a loop cycle).
+                let syncedAt = Date.now
+                self.pumpDelegate.notify { _ in completion?(syncedAt) }
             }
         }
     }
@@ -1168,6 +1182,7 @@ public extension MedtrumPumpManager {
         state.bolusDose = nil
         state.lastSync = Date.now
         notifyStateDidChange()
+        bluetooth.bolusEnded()
 
         pumpDelegate.notify { delegate in
             guard let delegate = delegate else {
@@ -1206,6 +1221,7 @@ public extension MedtrumPumpManager {
         state.lastSync = Date.now
         state.bolusDose = nil
         notifyStateDidChange()
+        bluetooth.bolusEnded()
 
         pumpDelegate.notify { delegate in
             guard let delegate = delegate else {
