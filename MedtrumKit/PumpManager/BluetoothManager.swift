@@ -200,6 +200,10 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
         for completion in attempt.takeCompletions() {
             report(error, to: completion)
         }
+
+        // A connect can come up after every caller stopped waiting on it: no exchange then ends
+        // that lets the link go.
+        if error == nil { letGoIfIdle() }
     }
 
     private func rememberPeripheral() {
