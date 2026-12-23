@@ -209,9 +209,8 @@ extension PeripheralManager {
 
             // On a shared patch, another controller's marks in its history end the connect here.
             let refusal = pumpManager?.historyCheck(of: syncResponse) { index in
-                guard let patchId = self.pumpManager?.state.patchId.toUInt64(),
-                      case let .success(data) = self.writePacket(GetRecordPacket(index: index, patchId: patchId)) else { return nil }
-                return data as? PatchRecord
+                guard let patchId = self.pumpManager?.state.patchId.toUInt64() else { return nil }
+                return MedtrumPumpManager.patchRecord(from: self.writePacket(GetRecordPacket(index: index, patchId: patchId)))
             }
             if let refusal {
                 failConnect(refusal)

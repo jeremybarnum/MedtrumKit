@@ -1,4 +1,8 @@
-struct SetBolusResponse {}
+/// The answer names the record the patch expects to write for the bolus, the patch, and when the patch
+/// started it, on its own clock. Nil when the answer is too short to: the bolus was accepted all the same.
+struct SetBolusResponse {
+    let startTime: Date?
+}
 
 class SetBolusPacket: MedtrumBasePacket, MedtrumBasePacketProtocol {
     typealias T = SetBolusResponse
@@ -26,6 +30,8 @@ class SetBolusPacket: MedtrumBasePacket, MedtrumBasePacketProtocol {
     }
 
     func parseResponse() -> SetBolusResponse {
-        SetBolusResponse()
+        SetBolusResponse(
+            startTime: totalData.count >= 14 ? Date.fromMedtrumSeconds(totalData.subdata(in: 10 ..< 14).toUInt64()) : nil
+        )
     }
 }
