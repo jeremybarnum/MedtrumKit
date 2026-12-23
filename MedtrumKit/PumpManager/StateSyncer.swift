@@ -38,7 +38,11 @@ enum StateSyncer {
         // No session: the id kept can be stale - the previous patch's, or one never started - and would reject the new
         // patch's payloads. The storage gate below decides which id to keep then.
         let expectedPatchId = state.patchSessionEnded ? 0 : state.patchId.toUInt64()
-        let syncResponse = syncResponse.validated(expectedPatchId: expectedPatchId)
+        var syncResponse = syncResponse.validated(expectedPatchId: expectedPatchId)
+
+        // Another controller's bolus is over and its dose not reported yet: the total waits for it.
+        let totalIsAhead = pumpManager.totalIsAhead(in: syncResponse)
+        if totalIsAhead { syncResponse.reservoir = nil }
 
         StateSyncer.updatePumpState(syncResponse: syncResponse, pumpManager: pumpManager)
 
@@ -169,8 +173,8 @@ enum StateSyncer {
             pumpManager.checkBolusDone()
         }
 
-        if fullSync || !events.isEmpty {
-            pumpManager.state.lastSync = syncDate
+        if (fullSync && !totalIsAhead) || !events.isEmpty {
+            if !totalIsAhead { pumpManager.state.lastSync = syncDate }
             pumpManager.emitPumpEvents(events)
         }
 

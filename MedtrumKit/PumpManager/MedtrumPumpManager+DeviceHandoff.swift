@@ -186,12 +186,14 @@ extension MedtrumPumpManager: PumpDeliveryOdometer {
 
     public func refreshDeliveredUnits() async -> Bool {
         await withCheckedContinuation { done in
-            syncPumpData { synced in done.resume(returning: synced != nil) }
+            let asked = Date.now
+            syncPumpData { takenAt in done.resume(returning: takenAt.map { $0 >= asked } ?? false) }
         }
     }
 
-    /// This controller's own bolus, or another's that the last status showed running. The patch does not
-    /// say how much of that one is left: a minute is given, and the next read says whether it still runs.
+    /// This controller's own bolus, or another's that the last status showed running, asked for or sent by
+    /// the patch itself. The patch does not say how much of that one is left: a minute is given, and the
+    /// next status says whether it still runs.
     public var bolusUnderWayEndsAt: Date? {
         let end = state.bolusDose?.estimatedEndDate ?? state.trust.othersBolusSeenAt?.addingTimeInterval(60)
         return end.flatMap { $0 > Date() ? $0 : nil }
@@ -422,6 +424,7 @@ extension MedtrumPumpManager {
     /// A status taken on a checked link: all it shows is this controller's doing or the patch's own.
     func noteContact(_ status: SynchronizePacketResponse) {
         forgetAnotherPatch()
+        if othersBolusRuns(in: status) { state.trust.othersBolusSeenAt = Date() }
         if let storage = status.storage {
             let newest = Int(storage.sequence)
             // The record of another controller's bolus is still to be read (OthersDoses).

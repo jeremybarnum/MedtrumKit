@@ -155,6 +155,91 @@ final class OthersDosesTests: XCTestCase {
         XCTAssertNil(phone.othersDosesMissing)
     }
 
+    private func sync(_ status: SynchronizePacketResponse, full: Bool) {
+        StateSyncer.sync(syncResponse: status, state: phone.state, pumpManager: phone, duringReconnect: false, fullSync: full)
+    }
+
+    func testThePatchsOwnStatusesKeepTheBolusUnderWay() throws {
+        XCTAssertNil(check(status(newest: 10, bolus: (false, 0.4))))
+        // Two reads have failed since: the check at the connect is more than a minute old.
+        phone.state.trust.othersBolusSeenAt = Date().addingTimeInterval(-70)
+        XCTAssertNil(phone.bolusUnderWayEndsAt)
+        sync(status(newest: 10, bolus: (false, 1.9)), full: false)
+        XCTAssertGreaterThan(try XCTUnwrap(phone.bolusUnderWayEndsAt), Date().addingTimeInterval(50))
+        // One that says nothing of a bolus, or says it is over, does not.
+        phone.state.trust.othersBolusSeenAt = Date().addingTimeInterval(-70)
+        sync(status(newest: 10), full: false)
+        sync(status(newest: 10, bolus: (true, 4)), full: false)
+        XCTAssertNil(phone.bolusUnderWayEndsAt)
+        XCTAssertNotNil(phone.state.trust.othersBolusSeenAt)
+    }
+
+    func testAFinishedBolusIsReportedBeforeATotalThatIncludesIt() {
+        phone.state.initialReservoir = 100
+        phone.state.reservoir = 100
+        XCTAssertNil(check(status(newest: 10, bolus: (false, 0.4))))
+        let before = phone.state.lastSync
+        var over = status(newest: 10, bolus: (true, 4))
+        over.reservoir = 96
+
+        // Neither the patch's own status nor one asked for brings the total while the dose is owed.
+        for full in [false, true] {
+            sync(over, full: full)
+            XCTAssertTrue(phone.totalIsAhead(in: over))
+            XCTAssertEqual(phone.deliveredUnits?.units, 0)
+            XCTAssertEqual(phone.state.lastSync, before)
+        }
+        XCTAssertEqual(batches().flatMap { $0 }.count, 0)
+
+        // A link lost while its record is read leaves it owed.
+        over.storage = StorageData(sequence: 11, patchId: Double(patch))
+        phone.settleOthersBolus(status: over) { _ in nil }
+        XCTAssertTrue(phone.totalIsAhead(in: over))
+
+        records = [11: .bolus(start: at(-3), requested: 4, delivered: 4)]
+        phone.settleOthersBolus(status: over) { self.records[$0] }
+        XCTAssertFalse(phone.totalIsAhead(in: over))
+        XCTAssertEqual(batches().flatMap { $0 }.filter { $0.dose?.type == .bolus }.map { $0.dose?.deliveredUnits }, [4])
+        XCTAssertEqual(phone.deliveredUnits?.units, 0)
+        sync(over, full: true)
+        XCTAssertEqual(phone.deliveredUnits?.units, 4)
+        XCTAssertGreaterThan(phone.state.lastSync, before)
+        // Read a second time it is not reported again.
+        phone.settleOthersBolus(status: over) { _ in XCTFail("read again"); return nil }
+    }
+
+    /// The host stops on a finished bolus that ends in the future.
+    func testABolusReadTheMomentItIsOverDoesNotEndLater() throws {
+        XCTAssertNil(check(status(newest: 10, bolus: (false, 3.9))))
+        // 4 U take 160 s by the estimate; the patch was done after 150.
+        records = [11: .bolus(start: at(-2.5), requested: 4, delivered: 4)]
+        phone.settleOthersBolus(status: status(newest: 11, bolus: (true, 4))) { self.records[$0] }
+        let dose = try XCTUnwrap(batches().flatMap { $0 }.first { $0.dose?.type == .bolus }?.dose)
+        XCTAssertEqual(dose.startDate, at(-2.5))
+        XCTAssertLessThanOrEqual(dose.endDate, Date())
+        XCTAssertGreaterThan(dose.endDate, dose.startDate)
+    }
+
+    func testWithNoBolusOfAnothersEveryStatusIsTakenAsBefore() {
+        phone.state.initialReservoir = 100
+        phone.state.trust = PatchTrust(patchId: phone.state.patchId)
+        var now = status(newest: 11, bolus: (true, 1))
+        now.reservoir = 99
+        XCTAssertFalse(phone.totalIsAhead(in: now))
+        sync(now, full: true)
+        XCTAssertEqual(phone.deliveredUnits?.units, 1)
+    }
+
+    /// A dose the patch never writes a record of does not hold the total back for good.
+    func testABolusWithNoRecordIsSaidAfterTheWait() {
+        XCTAssertNil(check(status(newest: 10, bolus: (false, 0.4))))
+        let over = status(newest: 10, bolus: (true, 4))
+        phone.state.trust.othersBolusSeenAt = Date().addingTimeInterval(-MedtrumPumpManager.bolusRecordWait - 1)
+        phone.settleOthersBolus(status: over) { self.records[$0] }
+        XCTAssertFalse(phone.totalIsAhead(in: over))
+        XCTAssertEqual(phone.othersDosesMissing, "a bolus of another controller's has no record")
+    }
+
     func testAnUnreadableRecordIsAskedForTwiceAndSaid() {
         records = [11: .unreadable, 12: .bolus(start: at(-5), requested: 1, delivered: 1)]
         XCTAssertNil(check(status(newest: 12)))

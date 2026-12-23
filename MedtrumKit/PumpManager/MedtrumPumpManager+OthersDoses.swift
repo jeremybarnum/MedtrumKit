@@ -9,7 +9,8 @@
 //  reports their doses before it takes the status whose delivered total includes them. What still runs
 //  has no record yet. A temp basal is reported from the status, which says when it began. Of a bolus the
 //  status says only how much it has given, not when it began, so it has no name both controllers know:
-//  it is said to be under way (`bolusUnderWayEndsAt`) and reported once its record is there.
+//  it is said to be under way (`bolusUnderWayEndsAt`) and reported once its record is there. Between its
+//  end and that report no status's delivered total is taken: it would include a dose the host has not got.
 //
 
 import Foundation
@@ -96,8 +97,9 @@ extension MedtrumPumpManager {
             switch answer {
             case let .bolus(start, requested, delivered) where requested > 0:
                 let begin = hostDate(start)
-                let dose = DoseEntry(type: .bolus, startDate: begin,
-                                     endDate: begin.addingTimeInterval(estimatedDuration(toBolus: delivered)),
+                // It is over, so it does not end later than now: a record read at once can be ahead of the estimate.
+                let end = max(begin, min(Date.now, begin.addingTimeInterval(estimatedDuration(toBolus: delivered))))
+                let dose = DoseEntry(type: .bolus, startDate: begin, endDate: end,
                                      value: requested.rounded(toPlaces: 2), unit: .units, doseId: nil,
                                      deliveredUnits: delivered.rounded(toPlaces: 2), insulinType: state.insulinType)
                 events.append(.bolus(dose: dose, name: name(.bolus, start: start)))
@@ -183,14 +185,24 @@ extension MedtrumPumpManager {
                                unit: .unitsPerHour, doseId: nil, insulinType: state.insulinType))
     }
 
+    /// Whether `status` shows another controller's bolus, seen running at the take, still running.
+    func othersBolusRuns(in status: SynchronizePacketResponse) -> Bool {
+        state.trust.othersBolusSeenAt != nil && state.bolusDose == nil && status.bolus?.completed == false
+    }
+
+    /// Whether the delivered total of `status` may include a bolus of another controller's that is over
+    /// and not reported yet.
+    func totalIsAhead(in status: SynchronizePacketResponse) -> Bool {
+        state.trust.othersBolusSeenAt != nil && !othersBolusRuns(in: status)
+    }
+
     /// Another controller's bolus, seen running at the take: once it is over its record is read. Called
-    /// with each status read, on the link it came over.
+    /// with each status read, on the link it came over and before the status is taken.
     func settleOthersBolus(status: SynchronizePacketResponse, record: (Int) -> PatchRecord?) {
-        guard let seenAt = state.trust.othersBolusSeenAt else { return }
-        guard status.bolus?.completed ?? true else {
-            state.trust.othersBolusSeenAt = Date.now
-            return
-        }
+        // The host's read and the patch's own prompt can come together: the second finds it done.
+        othersBolusLock.lock()
+        defer { othersBolusLock.unlock() }
+        guard totalIsAhead(in: status), !status.invalidPayload, let seenAt = state.trust.othersBolusSeenAt else { return }
         guard let newest = status.storage.map({ Int($0.sequence) }), takeOthersDoses(status: status, newest: newest, record: record),
               state.trust.othersBolusSeenAt != nil, Date.now.timeIntervalSince(seenAt) > Self.bolusRecordWait else { return }
         state.trust.othersBolusSeenAt = nil

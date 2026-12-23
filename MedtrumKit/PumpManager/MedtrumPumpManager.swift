@@ -33,6 +33,8 @@ public class MedtrumPumpManager: DeviceManager {
 
     // Claimed before the bolus is sent: bolusDose is only set once the patch has accepted it
     private let bolusEnactLock = NSLock()
+    /// One read at a time of another controller's bolus (MedtrumPumpManager+OthersDoses).
+    let othersBolusLock = NSLock()
     private var isEnactingBolus = false
 
     /// for host-app logging
@@ -354,7 +356,8 @@ public extension MedtrumPumpManager {
 
                 // The sync's pump events go to the delegate in order; the completion follows them, so
                 // the host has stored what was read before the caller acts on it (a loop cycle).
-                let syncedAt = Date.now
+                // A total held back is as old as the last one taken, and the caller is told so.
+                let syncedAt = self.totalIsAhead(in: syncResponse) ? self.state.lastSync : Date.now
                 self.pumpDelegate.notify { _ in completion?(syncedAt) }
             }
         }
