@@ -340,6 +340,10 @@ public extension MedtrumPumpManager {
                     self.log.warning("State update: Failed to encode JSON")
                 }
 
+                let patchId = self.state.patchId.toUInt64()
+                self.settleOthersBolus(status: syncResponse.validated(expectedPatchId: patchId)) { index in
+                    Self.patchRecord(from: self.bluetooth.write(GetRecordPacket(index: index, patchId: patchId)))
+                }
                 StateSyncer.sync(
                     syncResponse: syncResponse,
                     state: self.state,
@@ -438,6 +442,9 @@ public extension MedtrumPumpManager {
                 activationType: activationType,
                 insulinType: self.state.insulinType
             )
+            if case let .success(answer) = writeResult {
+                self.nameOwnDose(doseEntry, patchStart: (answer as? SetBolusResponse)?.startTime)
+            }
 
             let events = [NewPumpEvent.bolus(unfinalizedDose: doseEntry)]
             self.emitPumpEvents(events, replacePendingEvents: false)
@@ -487,7 +494,7 @@ public extension MedtrumPumpManager {
 
             let dose = doseEntry.toDoseEntry()
             var events = self.runningTempBasal()
-            events.append(NewPumpEvent.bolus(dose: dose))
+            events.append(NewPumpEvent.bolus(dose: dose, name: doseEntry.sharedName))
 
             self.state.bolusDose = nil
             self.state.cancelingBolusSince = nil
@@ -576,8 +583,11 @@ public extension MedtrumPumpManager {
                 insulinType: self.state.insulinType,
                 automatic: automatic
             )
+            if case let .success(answer) = tempBasalResult {
+                self.nameOwnDose(tempBasalDose, patchStart: (answer as? SetTempBasalResponse)?.basalStartTime)
+            }
             var events = self.finalizedTempBasal(endedAt: Date.now)
-            events.append(NewPumpEvent.tempBasal(dose: tempBasalDose.toDoseEntry(isMutable: true)))
+            events.append(NewPumpEvent.tempBasal(dose: tempBasalDose.toDoseEntry(isMutable: true), name: tempBasalDose.sharedName))
 
             self.state.basalDose = tempBasalDose
             self.state.basalState = .tempBasal
@@ -1177,7 +1187,7 @@ public extension MedtrumPumpManager {
 
         let dose = doseEntry.toDoseEntry(useEstimatedEndDate: useEstimatedEndDate)
         var events = runningTempBasal()
-        events.append(NewPumpEvent.bolus(dose: dose))
+        events.append(NewPumpEvent.bolus(dose: dose, name: doseEntry.sharedName))
 
         state.bolusDose = nil
         state.lastSync = Date.now
@@ -1216,7 +1226,7 @@ public extension MedtrumPumpManager {
         doseEntry.deliveredUnits = doseEntry.value
         let dose = doseEntry.toDoseEntry(useEstimatedEndDate: true)
         var events = runningTempBasal()
-        events.append(NewPumpEvent.bolus(dose: dose))
+        events.append(NewPumpEvent.bolus(dose: dose, name: doseEntry.sharedName))
 
         state.lastSync = Date.now
         state.bolusDose = nil
@@ -1256,7 +1266,7 @@ public extension MedtrumPumpManager {
             await delegate.pumpManager(self, didError: .uncertainDelivery)
         }
 
-        return [NewPumpEvent.bolus(dose: dose)]
+        return [NewPumpEvent.bolus(dose: dose, name: doseEntry.sharedName)]
     }
 
     private func ensureConnectedAndActive(_ completion: @escaping (MedtrumConnectError?) -> Void) {
@@ -1299,16 +1309,16 @@ public extension MedtrumPumpManager {
             return []
         }
 
-        return [NewPumpEvent.tempBasal(dose: state.basalDose.toDoseEntry(isMutable: true))]
+        return [NewPumpEvent.tempBasal(dose: state.basalDose.toDoseEntry(isMutable: true), name: state.basalDose.sharedName)]
     }
 
     /// The current temp basal (if any), finalized as having stopped at `endedAt`
-    private func finalizedTempBasal(endedAt: Date) -> [NewPumpEvent] {
+    func finalizedTempBasal(endedAt: Date) -> [NewPumpEvent] {
         guard state.basalDose.type == .tempBasal else {
             return []
         }
 
-        return [NewPumpEvent.tempBasal(dose: state.basalDose.toDoseEntry(isMutable: false, endDate: endedAt))]
+        return [NewPumpEvent.tempBasal(dose: state.basalDose.toDoseEntry(isMutable: false, endDate: endedAt), name: state.basalDose.sharedName)]
     }
 
     func emitReservoirLevel() {

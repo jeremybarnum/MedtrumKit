@@ -4,26 +4,36 @@ import LoopKit
 public extension NewPumpEvent {
     private static let dateFormatter = ISO8601DateFormatter()
 
-    static func bolus(dose: DoseEntry) -> NewPumpEvent {
+    /// The name a dose has when no other controller needs to know it: its kind, its amount and its start
+    /// by this device's clock.
+    static func clockName(of dose: DoseEntry) -> String {
+        let amount = dose.type == .bolus ? dose.programmedUnits : dose.unitsPerHour
+        return "\(dose.type.rawValue) \(amount) \(dateFormatter.string(from: dose.startDate))"
+    }
+
+    /// The name a bolus or temp basal is reported under.
+    static func name(of dose: UnfinalizedDose) -> String {
+        dose.sharedName ?? clockName(of: dose.toDoseEntry(isMutable: true))
+    }
+
+    static func bolus(dose: DoseEntry, name: String? = nil) -> NewPumpEvent {
         NewPumpEvent(
             date: dose.startDate,
             dose: dose,
-            raw: "\(DoseType.bolus.rawValue) \(dose.programmedUnits) \(dateFormatter.string(from: dose.startDate))"
-                .data(using: .utf8) ?? Data([]),
+            raw: Data((name ?? clockName(of: dose)).utf8),
             title: String(localized: "Bolus", comment: "Pump Event title for UnfinalizedDose with doseType of .bolus")
         )
     }
 
     static func bolus(unfinalizedDose: UnfinalizedDose) -> NewPumpEvent {
-        NewPumpEvent.bolus(dose: unfinalizedDose.toDoseEntry(isMutable: true))
+        NewPumpEvent.bolus(dose: unfinalizedDose.toDoseEntry(isMutable: true), name: unfinalizedDose.sharedName)
     }
 
-    static func tempBasal(dose: DoseEntry) -> NewPumpEvent {
+    static func tempBasal(dose: DoseEntry, name: String? = nil) -> NewPumpEvent {
         NewPumpEvent(
             date: dose.startDate,
             dose: dose,
-            raw: "\(DoseType.tempBasal.rawValue) \(dose.unitsPerHour) \(dateFormatter.string(from: dose.startDate))"
-                .data(using: .utf8) ?? Data([]),
+            raw: Data((name ?? clockName(of: dose)).utf8),
             title: String(localized: "Temp Basal", comment: "Pump Event title for UnfinalizedDose with doseType of .tempBasal")
         )
     }

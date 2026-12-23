@@ -14,6 +14,19 @@ public class UnfinalizedDose {
     public let insulinType: InsulinType?
     public let automatic: Bool
     public var doseId: UUID?
+    /// The identity this dose is reported under, when it is not its kind, amount and start by this
+    /// device's clock (NewPumpEvent): on a patch shared with another controller, one both know it by.
+    public var sharedName: String?
+    /// A temp basal another controller set, running on the patch.
+    init(anothersTempRate rate: Double, startDate: Date, endDate: Date, insulinType: InsulinType?, sharedName: String) {
+        type = .tempBasal
+        value = rate
+        self.startDate = startDate
+        estimatedEndDate = endDate
+        self.insulinType = insulinType
+        automatic = true
+        self.sharedName = sharedName
+    }
 
     public init(doseId: UUID?, units: Double, duration: TimeInterval, activationType: BolusActivationType, insulinType: InsulinType?) {
         var estimatedEndDate = Date.now
@@ -119,6 +132,7 @@ public class UnfinalizedDose {
         if let doseIdString = (rawValue["doseId"] ?? rawValue["decisionId"]) as? String {
             self.doseId = UUID(uuidString: doseIdString)
         }
+        sharedName = rawValue["sharedName"] as? String
     }
 
     public var rawValue: RawValue {
@@ -132,6 +146,7 @@ public class UnfinalizedDose {
         raw["insulinType"] = insulinType?.rawValue
         raw["automatic"] = automatic
         raw["doseId"] = doseId?.uuidString
+        raw["sharedName"] = sharedName
 
         return raw
     }

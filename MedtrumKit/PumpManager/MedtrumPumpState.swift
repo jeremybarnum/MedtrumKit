@@ -415,6 +415,7 @@ public class MedtrumPumpState: RawRepresentable {
             "* isOnboarded: \(isOnboarded)",
             "* lastSync: \(lastSync)",
             "* pumpState: \(pumpState.rawValue)",
+            "* othersDosesMissing: \(trust.missing.isEmpty ? "none" : trust.missing.joined(separator: "; "))",
             "* pumpSN: \(pumpSN.hexEncodedString())",
             "* pumpName: \(pumpName)",
             "* model: \(model)",

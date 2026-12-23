@@ -26,6 +26,7 @@ extension MedtrumPumpState {
         var raw = rawValue
         Self.localKeys.forEach { raw[$0] = nil }
         raw["bolusDose"] = nil
+        raw["historyKnown"] = trust.historyKnown
         return raw
     }
 
@@ -34,6 +35,7 @@ extension MedtrumPumpState {
         var raw = shared
         raw["sessionToken"] = nil
         raw["backupSessionToken"] = nil
+        raw["historyKnown"] = nil
         return raw
     }
 
@@ -47,6 +49,7 @@ extension MedtrumPumpState {
         state.isConnected = false
         // The exporter ran the patch until now: the first connect takes what it finds as known.
         state.trust = PatchTrust(patchId: state.patchId, shared: true, expectsMarks: true)
+        state.trust.historyKnown = configuration.state["historyKnown"] as? PatchTrust.RawValue ?? [:]
         return state
     }
 
@@ -187,11 +190,11 @@ extension MedtrumPumpManager: PumpDeliveryOdometer {
         }
     }
 
-    /// Only this controller's own bolus: the patch says a bolus runs and how much it has given,
-    /// not how much was asked for.
+    /// This controller's own bolus, or another's that the last status showed running. The patch does not
+    /// say how much of that one is left: a minute is given, and the next read says whether it still runs.
     public var bolusUnderWayEndsAt: Date? {
-        guard let dose = state.bolusDose, dose.estimatedEndDate > Date() else { return nil }
-        return dose.estimatedEndDate
+        let end = state.bolusDose?.estimatedEndDate ?? state.trust.othersBolusSeenAt?.addingTimeInterval(60)
+        return end.flatMap { $0 > Date() ? $0 : nil }
     }
 }
 
@@ -233,6 +236,37 @@ struct PatchTrust: RawRepresentable {
     /// A basal command of this controller's went unanswered: the patch may have taken it, so the
     /// next connect does not count an unknown temp basal against another controller.
     var unansweredBasal = false
+    /// Doses of a time before the patch was shared, under the names they were reported by then
+    /// (MedtrumPumpManager+OthersDoses).
+    var clockNamed: [ClockNamed] = []
+    /// What of the other controllers' doses on this patch could not be read.
+    var missing: [String] = []
+    /// A bolus this controller did not send was running when the patch last showed it: its record is
+    /// still to be read.
+    var othersBolusSeenAt: Date?
+
+    struct ClockNamed {
+        let type: DoseType
+        let start: Date
+        let name: String
+    }
+
+    /// What the other controller needs to read on from here, and to know a dose by its name.
+    var historyKnown: RawValue {
+        get {
+            var raw: RawValue = ["clockNamed": clockNamed.map { ["type": $0.type.rawValue, "start": $0.start, "name": $0.name] as [String: Any] }]
+            raw["storageSequence"] = storageSequence
+            return raw
+        }
+        set {
+            storageSequence = newValue["storageSequence"] as? Int
+            clockNamed = (newValue["clockNamed"] as? [[String: Any]] ?? []).compactMap { raw in
+                guard let type = (raw["type"] as? String).flatMap(DoseType.init(rawValue:)), let start = raw["start"] as? Date,
+                      let name = raw["name"] as? String else { return nil }
+                return ClockNamed(type: type, start: start, name: name)
+            }
+        }
+    }
 
     init(patchId: Data = Data(), shared: Bool = false, expectsMarks: Bool = false) {
         self.patchId = patchId
@@ -245,7 +279,9 @@ struct PatchTrust: RawRepresentable {
         shared = rawValue["shared"] as? Bool ?? false
         expectsMarks = rawValue["expectsMarks"] as? Bool ?? false
         detectedAt = rawValue["detectedAt"] as? Date
-        storageSequence = rawValue["storageSequence"] as? Int
+        missing = rawValue["missing"] as? [String] ?? []
+        othersBolusSeenAt = rawValue["othersBolusSeenAt"] as? Date
+        historyKnown = rawValue["historyKnown"] as? RawValue ?? ["storageSequence": rawValue["storageSequence"] as Any]
         segments = (rawValue["segments"] as? [[String: Any]] ?? []).compactMap { raw in
             (raw["start"] as? Date).map { Segment(start: $0, minutes: raw["minutes"] as? Double) }
         }
@@ -259,7 +295,9 @@ struct PatchTrust: RawRepresentable {
         var raw: RawValue = ["patchId": patchId, "shared": shared, "expectsMarks": expectsMarks,
                              "unansweredBasal": unansweredBasal]
         raw["detectedAt"] = detectedAt
-        raw["storageSequence"] = storageSequence
+        raw["historyKnown"] = historyKnown
+        raw["missing"] = missing
+        raw["othersBolusSeenAt"] = othersBolusSeenAt
         raw["segments"] = segments.map { segment -> [String: Any] in
             var raw: [String: Any] = ["start": segment.start]
             raw["minutes"] = segment.minutes
@@ -287,11 +325,14 @@ struct PatchTrust: RawRepresentable {
     }
 }
 
-/// One entry of the patch's history, as far as the check reads it.
+/// One entry of the patch's history. Times are the patch's own.
 enum PatchRecord {
-    case bolus(start: Date, requested: Double)
-    case basal(start: Date, end: Date, type: BasalType, endReason: UInt8)
+    case bolus(start: Date, requested: Double, delivered: Double)
+    case basal(start: Date, end: Date, type: BasalType, endReason: UInt8, rate: Double, delivered: Double)
+    /// An alarm, a day's total: no dose.
     case other
+    /// Not the record asked for, or damaged: it may have been a dose.
+    case unreadable
 }
 
 /// Reads one record of the patch's history by its number.
@@ -299,8 +340,8 @@ class GetRecordPacket: MedtrumBasePacket, MedtrumBasePacketProtocol {
     typealias T = PatchRecord
 
     let commandType: UInt8 = CommandType.GET_RECORD
-    /// The 6-byte answer header, the 12-byte record header, the shortest record body and 5 trailing bytes.
-    let mimimumDataSize: Int = 31
+    /// The 6-byte answer header and the 12-byte record header.
+    let mimimumDataSize: Int = 18
 
     let index: Int
     let patchId: UInt64
@@ -315,25 +356,45 @@ class GetRecordPacket: MedtrumBasePacket, MedtrumBasePacketProtocol {
     }
 
     func parseResponse() -> PatchRecord {
-        // After the answer's header: marker, type at 2, serial, patch, number, then the body at 12.
+        // After the answer's header: marker, the record's length, type at 2, serial, patch at 8, number at
+        // 10, then the body at 12.
         let record = 6, body = record + 12
+        let end = record + Int(totalData[record + 1])
+        guard totalData[record] == 0xAA, end >= body, totalData.count >= end,
+              totalData.subdata(in: record + 8 ..< record + 10).toUInt64() == patchId & 0xFFFF,
+              totalData.subdata(in: record + 10 ..< body).toUInt64() == UInt64(index)
+        else { return .unreadable }
+
+        /// The body is whole: with the checksum newer patches end a record in, that is right. The answers of
+        /// older ones end with the body.
+        func holds(_ size: Int) -> Bool {
+            guard end >= body + size + 4 else { return end >= body + size }
+            return totalData.subdata(in: end - 4 ..< end).toUInt64() == UInt64(Self.checksum(totalData[record ..< end - 4]))
+        }
+        func date(_ offset: Int) -> Date { Date.fromMedtrumSeconds(totalData.subdata(in: body + offset ..< body + offset + 4).toUInt64()) }
+        func units(_ offset: Int) -> Double { totalData.subdata(in: body + offset ..< body + offset + 2).toDouble() * 0.05 }
+        // 65 and 66 are 1 and 2 with a flag nobody has decoded; the body is the same.
         switch totalData[record + 2] {
-        case 1 where totalData.count >= body + 12:
-            return .bolus(start: Date.fromMedtrumSeconds(totalData.subdata(in: body + 4 ..< body + 8).toUInt64()),
-                          requested: totalData.subdata(in: body + 8 ..< body + 10).toDouble() * 0.05)
-        case 2 where totalData.count >= body + 10:
-            return .basal(start: Date.fromMedtrumSeconds(totalData.subdata(in: body ..< body + 4).toUInt64()),
-                          end: Date.fromMedtrumSeconds(totalData.subdata(in: body + 4 ..< body + 8).toUInt64()),
-                          type: BasalType(rawValue: totalData[body + 8]) ?? .NONE,
-                          endReason: totalData[body + 9])
+        case 1, 65:
+            guard holds(28) else { return .unreadable }
+            return .bolus(start: date(4), requested: units(8), delivered: units(10))
+        case 2, 66:
+            guard holds(16) else { return .unreadable }
+            return .basal(start: date(0), end: date(4), type: BasalType(rawValue: totalData[body + 8]) ?? .NONE,
+                          endReason: totalData[body + 9], rate: units(10), delivered: units(12))
         default:
             return .other
         }
     }
-}
 
-private extension BasalType {
-    var isTemp: Bool { self == .ABSOLUTE_TEMP || self == .RELATIVE_TEMP }
+    /// CRC-32/MPEG-2.
+    static func checksum(_ data: Data) -> UInt32 {
+        data.reduce(UInt32.max) { crc, byte in
+            (0 ..< 8).reduce(crc ^ UInt32(byte) << 24) { crc, _ in
+                crc & 0x8000_0000 != 0 ? crc << 1 ^ 0x04C1_1DB7 : crc << 1
+            }
+        }
+    }
 }
 
 extension MedtrumPumpManager {
@@ -363,7 +424,8 @@ extension MedtrumPumpManager {
         forgetAnotherPatch()
         if let storage = status.storage {
             let newest = Int(storage.sequence)
-            state.trust.storageSequence = newest
+            // The record of another controller's bolus is still to be read (OthersDoses).
+            if state.trust.othersBolusSeenAt == nil { state.trust.storageSequence = newest }
             // Its bolus is over and a record has been written since it was sent.
             if let own = state.trust.ownBolus, state.bolusDose == nil, newest > own.after { state.trust.ownBolus = nil }
         }
@@ -403,6 +465,10 @@ extension MedtrumPumpManager {
         }
         let newest = status.storage.map { Int($0.sequence) }
         if state.trust.expectsMarks {
+            // What the other controller gave is reported before this status, whose total includes it.
+            if let newest, !takeOthersDoses(status: status, newest: newest, record: record) {
+                return .failedToCompleteAuthorizationFlow(localizedError: "the link went down while the patch's history was read")
+            }
             state.trust.expectsMarks = false
             state.trust.segments = []
             state.trust.storageSequence = newest
@@ -410,6 +476,7 @@ extension MedtrumPumpManager {
             state.trust.unansweredBasal = false
             return nil
         }
+        settleOthersBolus(status: status, record: record)
         guard let evidence = otherControllerEvidence(in: status, newest: newest, record: record) else {
             state.trust.unansweredBasal = false
             return nil
@@ -421,26 +488,26 @@ extension MedtrumPumpManager {
     }
 
     private func otherControllerEvidence(in status: SynchronizePacketResponse, newest: Int?, record: (Int) -> PatchRecord?) -> String? {
-        if let bolus = status.bolus, !bolus.completed, state.trust.ownBolus == nil {
+        if let bolus = status.bolus, !bolus.completed, state.trust.ownBolus == nil, state.trust.othersBolusSeenAt == nil {
             return "a bolus is being given that this controller did not send"
         }
         // A temp basal this controller does not know is another's, unless a basal command of its
         // own went unanswered.
         let ownUnknown = state.trust.unansweredBasal
-        if let basal = status.basal, basal.type.isTemp, state.trust.knows(basal.startTime) == nil, !ownUnknown {
+        if let basal = status.basal, basal.type.isTempBasal(), state.trust.knows(basal.startTime) == nil, !ownUnknown {
             return String(format: "a temp basal of %.2f U/hr is running that this controller did not set", basal.rate)
         }
         // No record accounted for yet: this connect is the first look at the history.
         guard let seen = state.trust.storageSequence, let newest, newest > seen else { return nil }
         for index in max(seen + 1, newest - Self.recordsReadAtConnect + 1) ... newest {
             switch record(index) {
-            case let .bolus(_, requested):
+            case let .bolus(_, requested, _):
                 // Its own bolus may have ended while it was away.
                 guard let own = state.trust.ownBolus, abs(own.units - requested) < 0.025 else {
                     return String(format: "record %d is a bolus of %.2f U this controller did not send", index, requested)
                 }
                 state.trust.ownBolus = nil
-            case let .basal(start, end, type, endReason) where type.isTemp:
+            case let .basal(start, end, type, endReason, _, _) where type.isTempBasal():
                 guard let known = state.trust.knows(start) else {
                     if ownUnknown { continue }
                     return "record \(index) is a temp basal this controller did not set"
