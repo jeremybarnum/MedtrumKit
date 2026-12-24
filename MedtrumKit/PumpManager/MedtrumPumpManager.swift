@@ -33,6 +33,8 @@ public class MedtrumPumpManager: DeviceManager {
 
     // Claimed before the bolus is sent: bolusDose is only set once the patch has accepted it
     private let bolusEnactLock = NSLock()
+    /// One read at a time of another controller's bolus (MedtrumPumpManager+OthersDoses).
+    let othersBolusLock = NSLock()
     private var isEnactingBolus = false
 
     /// for host-app logging
@@ -52,6 +54,7 @@ public class MedtrumPumpManager: DeviceManager {
         self.bluetooth = bluetooth ?? BluetoothManager(knownPeripheralIdentifier: state.peripheralIdentifier)
         refreshLogDeviceIdentifier()
 
+        #if os(iOS)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(appMovedToBackground),
@@ -65,6 +68,7 @@ public class MedtrumPumpManager: DeviceManager {
             object: nil
         )
 
+        #endif
         self.bluetooth.pumpManager = self
         MedtrumLogger.pumpManager = self
     }
@@ -89,6 +93,12 @@ public class MedtrumPumpManager: DeviceManager {
 
     public required convenience init?(rawState: RawStateValue) {
         self.init(state: MedtrumPumpState(rawValue: rawState))
+    }
+
+    /// Built from another controller's export (MedtrumPumpManager+DeviceHandoff).
+    public required convenience init?(adopting configuration: SharedPluginConfiguration, localState: [String: Any]?) {
+        guard let state = MedtrumPumpState.adopted(configuration, localState: localState) else { return nil }
+        self.init(state: state)
     }
 
     public var isOnboarded: Bool {
@@ -217,6 +227,7 @@ public class MedtrumPumpManager: DeviceManager {
         }
     }
 
+    #if os(iOS)
     private let backgroundTask = BackgroundTask()
     @objc func appMovedToBackground() {
         if state.useSilentTones {
@@ -228,6 +239,7 @@ public class MedtrumPumpManager: DeviceManager {
     @objc func appMovedToForeground() {
         backgroundTask.stopBackgroundTask()
     }
+    #endif
 }
 
 public extension MedtrumPumpManager {
@@ -267,7 +279,8 @@ public extension MedtrumPumpManager {
               Date.now.timeIntervalSince(activatedAt) < .minutes(4)
         else {
             log.info("Skipping status update -> data is fresh or not active: \(Int(age)) sec")
-            completion?(nil)
+            // LoopKit: the date of the last sync with the pump; nil only if there has been none.
+            completion?(state.lastSync == Date.distantPast ? nil : state.lastSync)
             return
         }
 
@@ -283,9 +296,10 @@ public extension MedtrumPumpManager {
     func syncPumpData(completion: ((Date?) -> Void)?) {
         log.info("Sync pump data")
 
-        #if targetEnvironment(simulator)
+        #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             pumpDelegate.notify { delegate in
                 self.state.reservoir = Double(Int.random(in: 10 ..< 200))
+                self.state.reservoirReadAt = Date.now
                 if self.state.initialReservoir == nil {
                     self.state.initialReservoir = self.state.reservoir
                 }
@@ -329,6 +343,10 @@ public extension MedtrumPumpManager {
                     self.log.warning("State update: Failed to encode JSON")
                 }
 
+                let patchId = self.state.patchId.toUInt64()
+                self.settleOthersBolus(status: syncResponse.validated(expectedPatchId: patchId)) { index in
+                    Self.patchRecord(from: self.bluetooth.write(GetRecordPacket(index: index, patchId: patchId)))
+                }
                 StateSyncer.sync(
                     syncResponse: syncResponse,
                     state: self.state,
@@ -337,7 +355,11 @@ public extension MedtrumPumpManager {
                     fullSync: true
                 )
 
-                completion?(Date.now)
+                // The sync's pump events go to the delegate in order; the completion follows them, so
+                // the host has stored what was read before the caller acts on it (a loop cycle).
+                // A total held back is as old as the last one taken, and the caller is told so.
+                let syncedAt = self.totalIsAhead(in: syncResponse) ? self.state.lastSync : Date.now
+                self.pumpDelegate.notify { _ in completion?(syncedAt) }
             }
         }
     }
@@ -424,6 +446,9 @@ public extension MedtrumPumpManager {
                 activationType: activationType,
                 insulinType: self.state.insulinType
             )
+            if case let .success(answer) = writeResult {
+                self.nameOwnDose(doseEntry, patchStart: (answer as? SetBolusResponse)?.startTime)
+            }
 
             let events = [NewPumpEvent.bolus(unfinalizedDose: doseEntry)]
             self.emitPumpEvents(events, replacePendingEvents: false)
@@ -473,7 +498,7 @@ public extension MedtrumPumpManager {
 
             let dose = doseEntry.toDoseEntry()
             var events = self.runningTempBasal()
-            events.append(NewPumpEvent.bolus(dose: dose))
+            events.append(NewPumpEvent.bolus(dose: dose, name: doseEntry.sharedName))
 
             self.state.bolusDose = nil
             self.state.cancelingBolusSince = nil
@@ -562,8 +587,11 @@ public extension MedtrumPumpManager {
                 insulinType: self.state.insulinType,
                 automatic: automatic
             )
+            if case let .success(answer) = tempBasalResult {
+                self.nameOwnDose(tempBasalDose, patchStart: (answer as? SetTempBasalResponse)?.basalStartTime)
+            }
             var events = self.finalizedTempBasal(endedAt: Date.now)
-            events.append(NewPumpEvent.tempBasal(dose: tempBasalDose.toDoseEntry(isMutable: true)))
+            events.append(NewPumpEvent.tempBasal(dose: tempBasalDose.toDoseEntry(isMutable: true), name: tempBasalDose.sharedName))
 
             self.state.basalDose = tempBasalDose
             self.state.basalState = .tempBasal
@@ -1163,11 +1191,12 @@ public extension MedtrumPumpManager {
 
         let dose = doseEntry.toDoseEntry(useEstimatedEndDate: useEstimatedEndDate)
         var events = runningTempBasal()
-        events.append(NewPumpEvent.bolus(dose: dose))
+        events.append(NewPumpEvent.bolus(dose: dose, name: doseEntry.sharedName))
 
         state.bolusDose = nil
         state.lastSync = Date.now
         notifyStateDidChange()
+        bluetooth.bolusEnded()
 
         pumpDelegate.notify { delegate in
             guard let delegate = delegate else {
@@ -1201,11 +1230,12 @@ public extension MedtrumPumpManager {
         doseEntry.deliveredUnits = doseEntry.value
         let dose = doseEntry.toDoseEntry(useEstimatedEndDate: true)
         var events = runningTempBasal()
-        events.append(NewPumpEvent.bolus(dose: dose))
+        events.append(NewPumpEvent.bolus(dose: dose, name: doseEntry.sharedName))
 
         state.lastSync = Date.now
         state.bolusDose = nil
         notifyStateDidChange()
+        bluetooth.bolusEnded()
 
         pumpDelegate.notify { delegate in
             guard let delegate = delegate else {
@@ -1240,7 +1270,7 @@ public extension MedtrumPumpManager {
             await delegate.pumpManager(self, didError: .uncertainDelivery)
         }
 
-        return [NewPumpEvent.bolus(dose: dose)]
+        return [NewPumpEvent.bolus(dose: dose, name: doseEntry.sharedName)]
     }
 
     private func ensureConnectedAndActive(_ completion: @escaping (MedtrumConnectError?) -> Void) {
@@ -1283,16 +1313,16 @@ public extension MedtrumPumpManager {
             return []
         }
 
-        return [NewPumpEvent.tempBasal(dose: state.basalDose.toDoseEntry(isMutable: true))]
+        return [NewPumpEvent.tempBasal(dose: state.basalDose.toDoseEntry(isMutable: true), name: state.basalDose.sharedName)]
     }
 
     /// The current temp basal (if any), finalized as having stopped at `endedAt`
-    private func finalizedTempBasal(endedAt: Date) -> [NewPumpEvent] {
+    func finalizedTempBasal(endedAt: Date) -> [NewPumpEvent] {
         guard state.basalDose.type == .tempBasal else {
             return []
         }
 
-        return [NewPumpEvent.tempBasal(dose: state.basalDose.toDoseEntry(isMutable: false, endDate: endedAt))]
+        return [NewPumpEvent.tempBasal(dose: state.basalDose.toDoseEntry(isMutable: false, endDate: endedAt), name: state.basalDose.sharedName)]
     }
 
     func emitReservoirLevel() {

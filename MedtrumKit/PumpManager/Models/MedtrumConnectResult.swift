@@ -11,6 +11,8 @@ public enum MedtrumConnectError: LocalizedError {
     case isBolussing
     case isSuspended
     case isBelowMinimumBolus
+    /// Another controller has the patch, or was found using it.
+    case notInControl(localizedError: String)
 
     public var errorDescription: String? {
         switch self {
@@ -20,7 +22,8 @@ public enum MedtrumConnectError: LocalizedError {
             return localizedErr
         case let .failedToEnableNotify(localizedErr):
             return localizedErr
-        case let .failedToCompleteAuthorizationFlow(localizedErr):
+        case let .failedToCompleteAuthorizationFlow(localizedErr),
+             let .notInControl(localizedErr):
             return localizedErr
         case .failedToConnectToDevice:
             return String(

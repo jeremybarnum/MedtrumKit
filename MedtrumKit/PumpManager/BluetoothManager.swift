@@ -14,7 +14,7 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     let logger = MedtrumLogger(category: "BluetoothManager")
 
     var manager: CBCentralManager!
-    let managerQueue = DispatchQueue(label: "com.nightscout.MedtrumKit.bluetoothManagerQueue", qos: .unspecified)
+    let managerQueue: DispatchQueue
 
     private var peripheral: CBPeripheral?
     private var peripheralManager: PeripheralManager?
@@ -26,6 +26,27 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
 
     private var reconnectAttempts = 0
     private var reconnectTask: Task<Void, Never>?
+
+    /// A controller built from another's settings connects for each exchange and lets go when it
+    /// ends, so the controller it shares the patch with can reach the patch in between. The link
+    /// stays up while a bolus is given: only a live link tells the driver the bolus has finished.
+    private var connectsPerExchange: Bool { pumpManager?.state.passedConfiguration == true }
+    private var exchangesInFlight = 0 // managerQueue
+    /// This side dropped the link and its disconnect has not arrived yet. managerQueue.
+    private var lettingGo = false
+
+    /// Must be called on `managerQueue`.
+    private func letGoIfIdle() {
+        guard connectsPerExchange, exchangesInFlight == 0, attempt == nil, pumpManager?.state.bolusDose == nil,
+              let peripheral, peripheral.state != .disconnected else { return }
+        logger.info("Exchange done: letting go of the link")
+        lettingGo = true
+        manager.cancelPeripheralConnection(peripheral)
+    }
+
+    func bolusEnded() {
+        managerQueue.async { self.letGoIfIdle() }
+    }
 
     // MUST NOT be called from within managerQueue - deadlock
     public var isConnected: Bool {
@@ -53,17 +74,36 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     /// change it; `pumpManager` is the authority everywhere else.
     private let identifierAtLaunch: UUID?
 
-    init(knownPeripheralIdentifier: UUID?, restoresState: Bool = true) {
+    init(knownPeripheralIdentifier: UUID?, restoresState: Bool = true, central: MedtrumCentral = .shared) {
         identifierAtLaunch = knownPeripheralIdentifier
+        managerQueue = restoresState
+            ? central.queue
+            : DispatchQueue(label: "com.nightscout.MedtrumKit.bluetoothManagerQueue", qos: .unspecified)
 
         super.init()
 
-        let options: [String: Any] = restoresState
-            ? [CBCentralManagerOptionRestoreIdentifierKey: "com.nightscout.MedtrumKit.bluetoothManager"]
-            : [:]
         managerQueue.sync {
-            self.manager = CBCentralManager(delegate: self, queue: managerQueue, options: options)
+            self.manager = restoresState
+                ? central.attach(self)
+                : CBCentralManager(delegate: self, queue: managerQueue, options: [:])
         }
+    }
+
+    /// A newer driver in this app has the central now (`MedtrumCentral`), so this one hears none of
+    /// its events from here. It drops what it holds about the link, without touching the central the
+    /// newer driver uses. Must be called on `managerQueue`.
+    func centralTaken() {
+        logger.info("A newer driver has the Bluetooth central: dropping the older driver's link state")
+        scanCompletion = nil
+        peripheralManager?.cleanup()
+        peripheralManager = nil
+        peripheral = nil
+        if let attempt {
+            finish(attempt, .failedToConnectToDevice)
+        }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectAttempts = 0
     }
 
     private func startScan(_ completion: @escaping (_ result: MedtrumScanResult) -> Void) {
@@ -91,6 +131,19 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
         if manager.isScanning {
             manager.stopScan()
             scanCompletion = nil
+        }
+
+        // Every link this side asks for starts here, whoever asks: while another controller has the
+        // patch, none is opened, and one the system restored already up is let go.
+        if let why = pumpManager?.notInControl {
+            logger.info("Not connecting: \(why)")
+            if peripheral.state != .disconnected {
+                manager.cancelPeripheralConnection(peripheral)
+            }
+            if let attempt {
+                finish(attempt, .notInControl(localizedError: why))
+            }
+            return
         }
 
         // cancelling a pending connect does not always produce a didDisconnect
@@ -129,8 +182,15 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
     /// sends three), and from managerQueue - which every caller of this is now on - it would
     /// deadlock outright, since that is the queue the response has to be delivered on.
     private func report(_ error: MedtrumConnectError?, to completion: @escaping (MedtrumConnectError?) -> Void) {
+        // A caller given the link does its exchange inside `completion`.
+        if error == nil { exchangesInFlight += 1 }
         DispatchQueue.global(qos: .userInitiated).async {
             completion(error)
+            guard error == nil else { return }
+            self.managerQueue.async {
+                self.exchangesInFlight -= 1
+                self.letGoIfIdle()
+            }
         }
     }
 
@@ -159,6 +219,10 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
         for completion in attempt.takeCompletions() {
             report(error, to: completion)
         }
+
+        // A connect can come up after every caller stopped waiting on it: no exchange then ends
+        // that lets the link go.
+        if error == nil { letGoIfIdle() }
     }
 
     private func rememberPeripheral() {
@@ -172,6 +236,8 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
 
     /// Must be called on `managerQueue`.
     private func scheduleReconnect() {
+        // Not in control of the patch: nothing reconnects. Per exchange: the next exchange connects.
+        guard pumpManager?.notInControl == nil, !connectsPerExchange else { return }
         // `ensureConnectedOnQueue` can retrieve the peripheral from stored identifier
         guard peripheral != nil || pumpManager?.state.peripheralIdentifier != nil else {
             // otherwise we would be retrying a scan, which doesn't work in the background
@@ -242,6 +308,11 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
                 armTimeout(inFlight, seconds: .seconds(15))
             }
 
+            return
+        }
+
+        if let why = pumpManager?.notInControl {
+            completion(.notInControl(localizedError: why))
             return
         }
 
@@ -420,7 +491,28 @@ class BluetoothManager: NSObject, CBCentralManagerDelegate {
             return .failure(error: .noManager)
         }
 
-        return peripheralManager.writePacket(packet)
+        let result = peripheralManager.writePacket(packet)
+        if case let .success(answer) = result {
+            pumpManager?.noteOwnCommand(packet, answer: answer)
+        } else {
+            pumpManager?.noteOwnCommand(packet, answer: nil)
+        }
+        return result
+    }
+
+    /// Drops the link and stops reconnecting; keeps the handle, unlike a forced disconnect.
+    func releaseLink() {
+        managerQueue.async {
+            self.reconnectTask?.cancel()
+            self.reconnectTask = nil
+            self.reconnectAttempts = 0
+            if let attempt = self.attempt {
+                self.finish(attempt, .failedToConnectToDevice)
+            }
+            if let peripheral = self.peripheral, peripheral.state != .disconnected {
+                self.manager.cancelPeripheralConnection(peripheral)
+            }
+        }
     }
 
     func disconnect(force: Bool = false) {
@@ -756,6 +848,13 @@ extension BluetoothManager {
             self.peripheralManager = nil
         }
 
+        if lettingGo {
+            // The link this side let go of is down. An exchange that asked meanwhile gets its connect.
+            lettingGo = false
+            if attempt != nil { connect(peripheral: peripheral) }
+            return
+        }
+
         if let attempt = attempt {
             logger.info("Disconnected during the connect sequence")
             finish(attempt, .failedToConnectToDevice)
@@ -785,5 +884,80 @@ extension BluetoothManager {
         if let attempt = attempt {
             finish(attempt, .failedToConnectToDevice)
         }
+    }
+}
+
+/// The app's one Bluetooth central for Medtrum patches. A central made with a restoration identifier
+/// holds it while that central lives, and a second one made with the same identifier meanwhile never
+/// powers on: its state stays unsupported. On the watch a driver is built for each loan of the patch,
+/// and an older driver can outlive its loan, so every driver attaches to this one central, which passes
+/// its events to the driver attached last.
+final class MedtrumCentral: NSObject, CBCentralManagerDelegate {
+    static let shared = MedtrumCentral(restoreIdentifier: "com.nightscout.MedtrumKit.bluetoothManager")
+
+    /// Nil only in tests: a test bundle has no app, so no Bluetooth background mode to restore into.
+    private let restoreIdentifier: String?
+    let queue = DispatchQueue(label: "com.nightscout.MedtrumKit.bluetoothManagerQueue", qos: .unspecified)
+    private var central: CBCentralManager? // queue
+    private weak var driver: BluetoothManager? // queue
+
+    /// Must be called on `queue`. The central is made at the first attach, after `driver` is set, so
+    /// a restoration at launch reaches that driver.
+    func attach(_ newDriver: BluetoothManager) -> CBCentralManager {
+        if let previous = driver, previous !== newDriver {
+            previous.centralTaken()
+        }
+        driver = newDriver
+
+        if let central {
+            // A central reports its state once, when it is made. A driver attached later gets that
+            // report too, as it would from a central of its own.
+            queue.async { [weak self, weak newDriver] in
+                guard let newDriver, self?.driver === newDriver else { return }
+                newDriver.centralManagerDidUpdateState(central)
+            }
+            return central
+        }
+
+        let central = CBCentralManager(
+            delegate: self,
+            queue: queue,
+            options: restoreIdentifier.map { [CBCentralManagerOptionRestoreIdentifierKey: $0] } ?? [:]
+        )
+        self.central = central
+        return central
+    }
+
+    init(restoreIdentifier: String?) {
+        self.restoreIdentifier = restoreIdentifier
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        driver?.centralManagerDidUpdateState(central)
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        driver?.centralManager(central, willRestoreState: dict)
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi: NSNumber
+    ) {
+        driver?.centralManager(central, didDiscover: peripheral, advertisementData: advertisementData, rssi: rssi)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        driver?.centralManager(central, didConnect: peripheral)
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        driver?.centralManager(central, didDisconnectPeripheral: peripheral, error: error)
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        driver?.centralManager(central, didFailToConnect: peripheral, error: error)
     }
 }

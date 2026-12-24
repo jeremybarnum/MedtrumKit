@@ -38,7 +38,11 @@ enum StateSyncer {
         // No session: the id kept can be stale - the previous patch's, or one never started - and would reject the new
         // patch's payloads. The storage gate below decides which id to keep then.
         let expectedPatchId = state.patchSessionEnded ? 0 : state.patchId.toUInt64()
-        let syncResponse = syncResponse.validated(expectedPatchId: expectedPatchId)
+        var syncResponse = syncResponse.validated(expectedPatchId: expectedPatchId)
+
+        // Another controller's bolus is over and its dose not reported yet: the total waits for it.
+        let totalIsAhead = pumpManager.totalIsAhead(in: syncResponse)
+        if totalIsAhead { syncResponse.reservoir = nil }
 
         StateSyncer.updatePumpState(syncResponse: syncResponse, pumpManager: pumpManager)
 
@@ -54,6 +58,7 @@ enum StateSyncer {
                 pumpManager.emitAlert(alertType: .lowReservoir(level: reservoir))
             }
 
+            state.reservoirReadAt = syncDate
             if state.reservoir != reservoir {
                 state.reservoir = reservoir
 
@@ -110,6 +115,7 @@ enum StateSyncer {
                 case .tempBasal:
                     // A temp basal was running - finalize it, and go back to scheduled basal
                     let finishedTempBasal = state.basalDose.toDoseEntry(isMutable: false, endDate: eventTime)
+                    let name = state.basalDose.sharedName
                     state.basalDose = UnfinalizedDose(
                         basalRate: state.currentBaseBasalRate,
                         insulinType: state.insulinType
@@ -117,7 +123,7 @@ enum StateSyncer {
 
                     events.append(NewPumpEvent.basal(dose: state.basalDose.toDoseEntry()))
                     // Record finalized temp basal, the scheduled basal above is already finalized
-                    events.append(NewPumpEvent.tempBasal(dose: finishedTempBasal))
+                    events.append(NewPumpEvent.tempBasal(dose: finishedTempBasal, name: name))
 
                 case .suspend:
                     // Delivery was suspended - report the resume. The suspend is already finalized.
@@ -156,6 +162,7 @@ enum StateSyncer {
                 state.patchId = patchId
             }
         }
+        pumpManager.noteContact(syncResponse)
 
         if let bolusProgress = syncResponse.bolus {
             pumpManager.updateBolusProgress(
@@ -167,8 +174,8 @@ enum StateSyncer {
             pumpManager.checkBolusDone()
         }
 
-        if fullSync || !events.isEmpty {
-            pumpManager.state.lastSync = syncDate
+        if (fullSync && !totalIsAhead) || !events.isEmpty {
+            if !totalIsAhead { pumpManager.state.lastSync = syncDate }
             pumpManager.emitPumpEvents(events)
         }
 
@@ -198,11 +205,12 @@ enum StateSyncer {
             eventTime = receivedAt
         }
         let dose = state.basalDose.toDoseEntry(isMutable: false, endDate: eventTime)
+        let name = state.basalDose.sharedName
         state.basalDose = UnfinalizedDose(suspendStartTime: eventTime)
 
         events.append(NewPumpEvent.suspend(dose: state.basalDose.toDoseEntry()))
         if dose.type == .tempBasal {
-            events.append(NewPumpEvent.tempBasal(dose: dose))
+            events.append(NewPumpEvent.tempBasal(dose: dose, name: name))
         }
 
         return events

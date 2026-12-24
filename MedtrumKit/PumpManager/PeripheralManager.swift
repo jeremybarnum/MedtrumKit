@@ -26,12 +26,16 @@ class PeripheralManager: NSObject {
     private var writeResponse: MedtrumWriteResult<Any>?
     private var isInvalidated = false
     private var isReadyStorage = false
+    /// The patch's history has been checked on this link (MedtrumPumpManager+DeviceHandoff).
+    private var isHistoryCheckedStorage = false
     /* end */
 
     private let semaphore = DispatchSemaphore(value: 1)
 
     /* access must be serialized with stateLock, prevents concurrent `considerFullSync` runs */
     private var isFullSyncInFlight = false
+    /// When the record of another controller's bolus was last asked for on the patch's own prompt.
+    private var recordAskedAt = Date.distantPast
 
     public init(
         _ peripheral: CBPeripheral,
@@ -72,6 +76,19 @@ class PeripheralManager: NSObject {
         stateLock.lock()
         defer { stateLock.unlock() }
         return isReadyStorage
+    }
+
+    private var isHistoryChecked: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return isHistoryCheckedStorage
+        }
+        set {
+            stateLock.lock()
+            isHistoryCheckedStorage = newValue
+            stateLock.unlock()
+        }
     }
 
     private var isInvalidatedLocked: Bool {
@@ -192,6 +209,17 @@ extension PeripheralManager {
                 return
             }
 
+            // On a shared patch, another controller's marks in its history end the connect here.
+            let refusal = pumpManager?.historyCheck(of: syncResponse) { index in
+                guard let patchId = self.pumpManager?.state.patchId.toUInt64() else { return nil }
+                return MedtrumPumpManager.patchRecord(from: self.writePacket(GetRecordPacket(index: index, patchId: patchId)))
+            }
+            if let refusal {
+                failConnect(refusal)
+                return
+            }
+            isHistoryChecked = true
+
             parseStateUpdate(syncResponse, duringReconnect: true, fullSync: true)
             subscribe()
         }
@@ -229,6 +257,12 @@ extension PeripheralManager {
         }
 
         guard !isInvalidatedLocked else {
+            return
+        }
+
+        // A shared patch pushes its status from the moment the link is up: none is taken before
+        // the history check has passed this link.
+        guard isHistoryChecked || !pumpManager.state.trust.shared else {
             return
         }
 
@@ -328,9 +362,7 @@ extension PeripheralManager: CBPeripheralDelegate {
         }
 
         if characteristic.uuid == CBUUID.READ_UUID {
-            handleHeartbeat(data: data)
-
-            considerFullSync()
+            considerFullSync(recordDue: handleHeartbeat(data: data))
             return
         }
 
@@ -416,7 +448,8 @@ extension PeripheralManager: CBPeripheralDelegate {
         writeCallback.leave()
     }
 
-    private func handleHeartbeat(data: Data) {
+    /// Whether the status the patch sent leaves the record of another controller's bolus to be read.
+    private func handleHeartbeat(data: Data) -> Bool {
         log.debug("READ -> Got data: \(data.hexEncodedString())")
 
         let packet = NotificationPacket()
@@ -425,19 +458,22 @@ extension PeripheralManager: CBPeripheralDelegate {
 
         guard packet.hasEnoughData else {
             log.error("Heartbeat notification too short to parse: \(data.hexEncodedString())")
-            return
+            return false
         }
 
-        parseStateUpdate(packet.parseResponse(), duringReconnect: false, fullSync: false)
+        let status = packet.parseResponse()
+        parseStateUpdate(status, duringReconnect: false, fullSync: false)
+        return isReady && pumpManager?.totalIsAhead(in: status) == true
     }
 
-    private func considerFullSync() {
+    private func considerFullSync(recordDue: Bool) {
         guard let pumpManager else {
             return
         }
 
+        // Another controller's bolus is over: its record is read now, not when the data has aged.
         let age = Date.now.timeIntervalSince(pumpManager.state.lastSync)
-        guard age > MedtrumPumpManager.heartbeatSyncFreshnessInterval else {
+        guard recordDue || age > MedtrumPumpManager.heartbeatSyncFreshnessInterval else {
             return
         }
 
@@ -447,11 +483,12 @@ extension PeripheralManager: CBPeripheralDelegate {
         }
 
         stateLock.lock()
-        guard !isFullSyncInFlight else {
+        guard !isFullSyncInFlight, !recordDue || Date.now.timeIntervalSince(recordAskedAt) > 25 else {
             stateLock.unlock()
             return
         }
         isFullSyncInFlight = true
+        if recordDue { recordAskedAt = Date.now }
         stateLock.unlock()
 
         // Do the full sync off the loop's critical path.
@@ -477,6 +514,12 @@ extension PeripheralManager: CBPeripheralDelegate {
                     return
                 }
 
+                if let pumpManager = self.pumpManager {
+                    let patchId = pumpManager.state.patchId.toUInt64()
+                    pumpManager.settleOthersBolus(status: syncResponse.validated(expectedPatchId: patchId)) { index in
+                        MedtrumPumpManager.patchRecord(from: self.writePacket(GetRecordPacket(index: index, patchId: patchId)))
+                    }
+                }
                 self.parseStateUpdate(syncResponse, duringReconnect: false, fullSync: true)
 
                 if let pumpManager = self.pumpManager {

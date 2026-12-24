@@ -85,3 +85,115 @@ final class EnactBolusTests: XCTestCase {
         XCTAssertEqual(pumpManager.state.bolusDose?.value, 1)
     }
 }
+
+/// The delivered total carries the date of the status it came with, whatever is commanded since.
+final class DeliveredTotalDateTests: XCTestCase {
+    private var pumpManager: MedtrumPumpManager!
+    private var bluetooth: FakeBluetoothManager!
+
+    override func setUp() {
+        let state = MedtrumPumpState(nil)
+        state.pumpState = .active
+        state.patchSessionEnded = false
+        state.patchId = UInt64(146).toData(length: 4)
+        state.pumpSN = Data([1, 2, 3, 4])
+        state.initialReservoir = 100
+        bluetooth = FakeBluetoothManager(knownPeripheralIdentifier: nil, restoresState: false)
+        pumpManager = MedtrumPumpManager(state: state, bluetooth: bluetooth)
+    }
+
+    private func status(reservoir: Double?) -> SynchronizePacketResponse {
+        var status = SynchronizePacketResponse(state: .active, activeAlarms: [])
+        status.reservoir = reservoir
+        return status
+    }
+
+    private func take(_ reservoir: Double, full: Bool = true) {
+        StateSyncer.sync(syncResponse: status(reservoir: reservoir), state: pumpManager.state, pumpManager: pumpManager,
+                         duringReconnect: false, fullSync: full)
+    }
+
+    /// Answers the connect the driver asks for next.
+    private func connect() {
+        let asked = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !self.bluetooth.pendingConnects.isEmpty }, object: nil)
+        wait(for: [asked], timeout: 2)
+        let answer = bluetooth.pendingConnects.removeFirst()
+        DispatchQueue.global().async { answer(nil) }
+    }
+
+    private func refresh() -> Bool? {
+        let done = expectation(description: "read")
+        var read: Bool?
+        Task {
+            read = await pumpManager.refreshDeliveredUnits()
+            done.fulfill()
+        }
+        connect()
+        wait(for: [done], timeout: 2)
+        return read
+    }
+
+    func testACommandDoesNotMakeTheTotalNewer() throws {
+        take(98)
+        let total = try XCTUnwrap(pumpManager.deliveredUnits)
+        XCTAssertEqual(total.units, 2)
+
+        let set = expectation(description: "temp basal")
+        pumpManager.enactTempBasal(doseId: nil, unitsPerHour: 1, duration: .minutes(30), automatic: true) { error in
+            XCTAssertNil(error)
+            set.fulfill()
+        }
+        connect()
+        wait(for: [set], timeout: 2)
+
+        XCTAssertGreaterThan(pumpManager.state.lastSync, total.at)
+        XCTAssertEqual(pumpManager.deliveredUnits?.units, 2)
+        XCTAssertEqual(pumpManager.deliveredUnits?.at, total.at)
+    }
+
+    func testAReadIsNewsOnlyWithATotal() throws {
+        take(98)
+        let first = try XCTUnwrap(pumpManager.deliveredUnits?.at)
+        bluetooth.writeResults = [.success(data: status(reservoir: nil))]
+        XCTAssertEqual(refresh(), false)
+        XCTAssertEqual(pumpManager.deliveredUnits?.at, first)
+
+        bluetooth.writeResults = [.success(data: status(reservoir: 97))]
+        XCTAssertEqual(refresh(), true)
+        XCTAssertEqual(pumpManager.deliveredUnits?.units, 3)
+        XCTAssertGreaterThan(try XCTUnwrap(pumpManager.deliveredUnits?.at), first)
+    }
+
+    /// The patch's own statuses bring totals too, also ones that say the same as before.
+    func testEveryTotalTheStatusBringsIsDated() throws {
+        take(98)
+        let first = try XCTUnwrap(pumpManager.deliveredUnits?.at)
+        take(98, full: false)
+        let second = try XCTUnwrap(pumpManager.deliveredUnits?.at)
+        XCTAssertGreaterThan(second, first)
+    }
+
+    func testTheDateGoesWithTheTotal() async throws {
+        take(98)
+        let read = try XCTUnwrap(pumpManager.deliveredUnits?.at)
+        pumpManager.state.lastSync = read.addingTimeInterval(60)
+
+        // Over a relaunch, and to the other controller.
+        for raw in [pumpManager.state.rawValue, pumpManager.state.shared] {
+            let copy = MedtrumPumpManager(state: MedtrumPumpState(rawValue: raw),
+                                          bluetooth: FakeBluetoothManager(knownPeripheralIdentifier: nil, restoresState: false))
+            XCTAssertEqual(copy.deliveredUnits?.at, read)
+        }
+
+        // And back, in its report.
+        let lender = MedtrumPumpManager(state: MedtrumPumpState(rawValue: pumpManager.state.rawValue),
+                                        bluetooth: FakeBluetoothManager(knownPeripheralIdentifier: nil, restoresState: false))
+        lender.state.controlReleased = true
+        take(95)
+        let later = try XCTUnwrap(pumpManager.deliveredUnits?.at)
+        pumpManager.state.lastSync = later.addingTimeInterval(60)
+        await lender.syncDeviceState(from: pumpManager.exportStateReport())
+        XCTAssertEqual(lender.deliveredUnits?.units, 5)
+        XCTAssertEqual(lender.deliveredUnits?.at, later)
+    }
+}

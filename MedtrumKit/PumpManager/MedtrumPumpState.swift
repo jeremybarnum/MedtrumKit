@@ -58,6 +58,9 @@ public class MedtrumPumpState: RawRepresentable {
         sessionToken = rawValue["sessionToken"] as? Data ?? Data()
         backupSessionToken = rawValue["backupSessionToken"] as? Data ?? Data()
         patchId = rawValue["patchId"] as? Data ?? Data()
+        controlReleased = rawValue["controlReleased"] as? Bool ?? false
+        passedConfiguration = rawValue["passedConfiguration"] as? Bool ?? false
+        trust = PatchTrust(rawValue: rawValue["trust"] as? PatchTrust.RawValue ?? [:])
         peripheralIdentifier = (rawValue["peripheralIdentifier"] as? String).flatMap { UUID(uuidString: $0) }
         patchActivatedAt = rawValue["patchActivatedAt"] as? Date ?? nil
         deviceType = rawValue["deviceType"] as? UInt8 ?? 0
@@ -68,6 +71,7 @@ public class MedtrumPumpState: RawRepresentable {
         maxDailyInsulin = rawValue["maxDailyInsulin"] as? Double ?? 100
         initialReservoir = rawValue["initialReservoir"] as? Double
         reservoir = rawValue["reservoir"] as? Double ?? 0
+        reservoirReadAt = rawValue["reservoirReadAt"] as? Date ?? lastSync
         battery = rawValue["battery"] as? Double ?? 0
         notificationAfterActivation = rawValue["notificationAfterActivation"] as? TimeInterval ?? .hours(72)
 
@@ -141,6 +145,7 @@ public class MedtrumPumpState: RawRepresentable {
         sessionToken = Data()
         backupSessionToken = Data()
         patchId = Data()
+        controlReleased = false
         peripheralIdentifier = nil
         patchActivatedAt = nil
         deviceType = 0
@@ -153,6 +158,7 @@ public class MedtrumPumpState: RawRepresentable {
         maxHourlyInsulin = 20
         maxDailyInsulin = 100
         reservoir = 0
+        reservoirReadAt = Date.distantPast
         battery = 0
         basalState = .active
         alarmSetting = .BeepOnly
@@ -180,6 +186,9 @@ public class MedtrumPumpState: RawRepresentable {
         value["sessionToken"] = sessionToken
         value["backupSessionToken"] = backupSessionToken
         value["patchId"] = patchId
+        value["controlReleased"] = controlReleased
+        value["passedConfiguration"] = passedConfiguration
+        value["trust"] = trust.rawValue
         value["peripheralIdentifier"] = peripheralIdentifier?.uuidString
         value["patchActivatedAt"] = patchActivatedAt
         value["patchGracePeriodFrom"] = patchGracePeriodFrom
@@ -197,6 +206,7 @@ public class MedtrumPumpState: RawRepresentable {
         value["bolusDose"] = bolusDose?.rawValue
         value["basalDose"] = basalDose.rawValue
         value["reservoir"] = reservoir
+        value["reservoirReadAt"] = reservoirReadAt
         value["battery"] = battery
         value["basalState"] = basalState.rawValue
         value["alarmSetting"] = alarmSetting.rawValue
@@ -235,6 +245,15 @@ public class MedtrumPumpState: RawRepresentable {
     public var backupSessionToken: Data
     public var patchId: Data
 
+    /// This controller has let the patch go to another (MedtrumPumpManager+DeviceHandoff).
+    public var controlReleased: Bool
+
+    /// Built from another controller's export, not set up through this one's screens.
+    public var passedConfiguration = false
+
+    /// What this controller knows of the patch's history (MedtrumPumpManager+DeviceHandoff).
+    var trust = PatchTrust()
+
     /// The CoreBluetooth identifier of the pump base we are paired with - the base carries the
     /// radio, so this survives a patch change. iOS keeps it stable, which lets us get a
     /// `CBPeripheral` back with `retrievePeripherals(withIdentifiers:)` instead of scanning. That
@@ -272,6 +291,8 @@ public class MedtrumPumpState: RawRepresentable {
     public var patchSessionEnded: Bool
     public var initialReservoir: Double?
     public var reservoir: Double
+    /// When the patch reported `reservoir`. `lastSync` is no date for it: a command renews that without a read.
+    public var reservoirReadAt: Date
     public var battery: Double
 
     // Patch settings
@@ -399,6 +420,7 @@ public class MedtrumPumpState: RawRepresentable {
             "* isOnboarded: \(isOnboarded)",
             "* lastSync: \(lastSync)",
             "* pumpState: \(pumpState.rawValue)",
+            "* othersDosesMissing: \(trust.missing.isEmpty ? "none" : trust.missing.joined(separator: "; "))",
             "* pumpSN: \(pumpSN.hexEncodedString())",
             "* pumpName: \(pumpName)",
             "* model: \(model)",
@@ -410,6 +432,7 @@ public class MedtrumPumpState: RawRepresentable {
             "* pumpTimeSyncedAt: \(pumpTimeSyncedAt)",
             "* insulinType: \(String(describing: insulinType))",
             "* reservoirLevel: \(reservoir)",
+            "* reservoirReadAt: \(reservoirReadAt)",
             "* lowReservoirWarning: \(String(describing: lowReservoirWarning))",
             "* bolusState: \(bolusState.rawValue)",
             "* bluetoothState: \(bluetoothState.rawValue)"
