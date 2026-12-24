@@ -118,6 +118,43 @@ final class OthersDosesTests: XCTestCase {
         XCTAssertEqual(batches(watch).last?.first { $0.dose?.type == .tempBasal }?.raw, name)
     }
 
+    /// The schedule's record between two temp basals: the first is cancelled, then the second set.
+    private func schedule(_ from: Double, _ to: Double) -> PatchRecord {
+        .basal(start: at(from), end: at(to), type: .STANDARD, endReason: 0, rate: 1.2, delivered: 0)
+    }
+
+    func testAScheduleOfNoLengthBetweenTwoTempBasalsIsNotReported() {
+        records = [11: temp(-10, -9, 5.15, 0.1), 12: schedule(-9, -9), 13: temp(-9, -5, 5.25, 0.35)]
+        XCTAssertNil(check(status(newest: 13, basal: (.STANDARD, at(-5), 1.2))))
+        let events = batches().flatMap { $0 }
+        XCTAssertEqual(events.filter { $0.dose?.type == .tempBasal }.map(\.date), [at(-10), at(-9)])
+        // The host takes a basal at the second a temp basal starts as that one's end.
+        XCTAssertEqual(events.filter { $0.dose?.type == .basal }.map(\.date), [at(-5)])
+    }
+
+    func testAScheduleOfNoLengthBeforeTheRunningTempBasalIsNotReported() {
+        records = [11: temp(-10, -9, 5.15, 0.1), 12: schedule(-9, -9)]
+        XCTAssertNil(check(status(newest: 12, basal: (.ABSOLUTE_TEMP, at(-9), 5.25))))
+        let events = batches().flatMap { $0 }
+        XCTAssertEqual(events.map(\.dose?.type), [.tempBasal, .tempBasal])
+        XCTAssertEqual(events.last?.date, at(-9))
+        XCTAssertEqual(events.last?.dose?.isMutable, true)
+    }
+
+    func testAScheduleBetweenTwoTempBasalsIsReported() {
+        records = [11: temp(-10, -9, 5.15, 0.1), 12: schedule(-9, -8), 13: temp(-8, -5, 5.25, 0.25)]
+        XCTAssertNil(check(status(newest: 13, basal: (.STANDARD, at(-5), 1.2))))
+        XCTAssertEqual(batches().flatMap { $0 }.filter { $0.dose?.type == .basal }.map(\.date), [at(-9), at(-5)])
+    }
+
+    func testBackOnTheScheduleAfterOneOfNoLengthIsReported() {
+        records = [11: temp(-10, -9, 5.15, 0.1), 12: schedule(-9, -9)]
+        XCTAssertNil(check(status(newest: 12, basal: (.STANDARD, at(-9), 1.2))))
+        let events = batches().flatMap { $0 }
+        XCTAssertEqual(events.map(\.dose?.type), [.tempBasal, .basal])
+        XCTAssertEqual(events.last?.date, at(-9))
+    }
+
     func testARunningTempBasalIsOneDoseWithItsRecord() {
         XCTAssertNil(check(status(newest: 10, basal: (.ABSOLUTE_TEMP, at(-12), 0.6))))
         let running = batches().last?.last

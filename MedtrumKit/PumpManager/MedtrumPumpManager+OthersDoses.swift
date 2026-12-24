@@ -111,9 +111,10 @@ extension MedtrumPumpManager {
                                      deliveredUnits: delivered.rounded(toPlaces: 2), insulinType: state.insulinType)
                 events.append(.tempBasal(dose: dose, name: name(.tempBasal, start: start)))
                 lastTempEnd = end
-            case let .basal(start, _, type, _, _, _) where lastTempEnd != nil && !type.isSuspendedByPump():
+            case let .basal(start, end, type, _, _, _) where lastTempEnd != nil && end > start && !type.isSuspendedByPump():
                 // Back to the schedule: says where the temp basal before it ended, to a host that holds a
-                // copy of it with its full length.
+                // copy of it with its full length. Not one of no length, between a temp basal cancelled and
+                // the next one set: the host takes a basal at the second a temp basal starts as that one's end.
                 events.append(scheduledBasal(from: start))
                 lastTempEnd = nil
             case .unreadable:
