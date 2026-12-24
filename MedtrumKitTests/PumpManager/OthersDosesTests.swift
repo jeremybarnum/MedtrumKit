@@ -57,6 +57,12 @@ final class OthersDosesTests: XCTestCase {
         .basal(start: at(from), end: at(to), type: .ABSOLUTE_TEMP, endReason: 0, rate: rate, delivered: units)
     }
 
+    /// The host rounds each temp down to whole `deliveryPulseUnits` and takes 0.2 U it can't explain for insulin
+    /// nobody recorded: eight hours of 5-minute temps must stay inside that, even if every one loses a whole unit
+    func testRoundingEachTempStaysInsideWhatTheHostAllows() {
+        XCTAssertLessThan(8 * 12 * phone.deliveryPulseUnits, 0.1)
+    }
+
     func testEachDoseIsReportedOnceWithWhatWasDelivered() {
         records = [11: temp(-40, -35, 1.2, 0.1), 12: .bolus(start: at(-34), requested: 2, delivered: 1.45), 13: .other]
         XCTAssertNil(check(status(newest: 13, basal: (.STANDARD, at(-35), 1))))

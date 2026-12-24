@@ -183,7 +183,9 @@ extension MedtrumPumpManager: PumpDeliveryOdometer {
         return (max(0, initial - state.reservoir), state.reservoirReadAt)
     }
 
-    public var deliveryPulseUnits: Double { 0.05 }
+    /// The host rounds each temp basal down to a whole number of these. The patch doses in 0.05 U steps but carries
+    /// the part of a step left at a temp's end over to what runs next, so 0.05 would leave insulin unexplained
+    public var deliveryPulseUnits: Double { 0.001 }
 
     public func refreshDeliveredUnits() async -> Bool {
         await withCheckedContinuation { done in
