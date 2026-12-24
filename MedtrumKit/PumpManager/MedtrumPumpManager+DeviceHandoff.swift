@@ -160,6 +160,7 @@ extension MedtrumPumpManager: ExclusiveDeviceControl {
         }
         state.pumpState = reported.pumpState
         state.reservoir = reported.reservoir
+        state.reservoirReadAt = reported.reservoirReadAt
         state.battery = reported.battery
         state.lastSync = reported.lastSync
         state.pumpTime = reported.pumpTime
@@ -179,7 +180,7 @@ extension MedtrumPumpManager: PumpDeliveryOdometer {
     /// first read after activation less that. Both controllers carry the same starting figure.
     public var deliveredUnits: (units: Double, at: Date)? {
         guard state.hasRunningPatch, let initial = state.initialReservoir else { return nil }
-        return (max(0, initial - state.reservoir), state.lastSync)
+        return (max(0, initial - state.reservoir), state.reservoirReadAt)
     }
 
     public var deliveryPulseUnits: Double { 0.05 }
@@ -187,7 +188,7 @@ extension MedtrumPumpManager: PumpDeliveryOdometer {
     public func refreshDeliveredUnits() async -> Bool {
         await withCheckedContinuation { done in
             let asked = Date.now
-            syncPumpData { takenAt in done.resume(returning: takenAt.map { $0 >= asked } ?? false) }
+            syncPumpData { synced in done.resume(returning: synced != nil && self.state.reservoirReadAt >= asked) }
         }
     }
 

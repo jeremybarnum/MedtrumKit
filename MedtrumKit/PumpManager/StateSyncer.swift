@@ -58,6 +58,7 @@ enum StateSyncer {
                 pumpManager.emitAlert(alertType: .lowReservoir(level: reservoir))
             }
 
+            state.reservoirReadAt = syncDate
             if state.reservoir != reservoir {
                 state.reservoir = reservoir
 

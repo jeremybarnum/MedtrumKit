@@ -299,6 +299,7 @@ public extension MedtrumPumpManager {
         #if MEDTRUM_SIMULATOR_SHORTCUTS // off in the Simulator rig: the simulated patch answers over Bluetooth
             pumpDelegate.notify { delegate in
                 self.state.reservoir = Double(Int.random(in: 10 ..< 200))
+                self.state.reservoirReadAt = Date.now
                 if self.state.initialReservoir == nil {
                     self.state.initialReservoir = self.state.reservoir
                 }

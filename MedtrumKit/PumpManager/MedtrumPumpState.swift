@@ -71,6 +71,7 @@ public class MedtrumPumpState: RawRepresentable {
         maxDailyInsulin = rawValue["maxDailyInsulin"] as? Double ?? 100
         initialReservoir = rawValue["initialReservoir"] as? Double
         reservoir = rawValue["reservoir"] as? Double ?? 0
+        reservoirReadAt = rawValue["reservoirReadAt"] as? Date ?? lastSync
         battery = rawValue["battery"] as? Double ?? 0
         notificationAfterActivation = rawValue["notificationAfterActivation"] as? TimeInterval ?? .hours(72)
 
@@ -157,6 +158,7 @@ public class MedtrumPumpState: RawRepresentable {
         maxHourlyInsulin = 20
         maxDailyInsulin = 100
         reservoir = 0
+        reservoirReadAt = Date.distantPast
         battery = 0
         basalState = .active
         alarmSetting = .BeepOnly
@@ -204,6 +206,7 @@ public class MedtrumPumpState: RawRepresentable {
         value["bolusDose"] = bolusDose?.rawValue
         value["basalDose"] = basalDose.rawValue
         value["reservoir"] = reservoir
+        value["reservoirReadAt"] = reservoirReadAt
         value["battery"] = battery
         value["basalState"] = basalState.rawValue
         value["alarmSetting"] = alarmSetting.rawValue
@@ -288,6 +291,8 @@ public class MedtrumPumpState: RawRepresentable {
     public var patchSessionEnded: Bool
     public var initialReservoir: Double?
     public var reservoir: Double
+    /// When the patch reported `reservoir`. `lastSync` is no date for it: a command renews that without a read.
+    public var reservoirReadAt: Date
     public var battery: Double
 
     // Patch settings
@@ -427,6 +432,7 @@ public class MedtrumPumpState: RawRepresentable {
             "* pumpTimeSyncedAt: \(pumpTimeSyncedAt)",
             "* insulinType: \(String(describing: insulinType))",
             "* reservoirLevel: \(reservoir)",
+            "* reservoirReadAt: \(reservoirReadAt)",
             "* lowReservoirWarning: \(String(describing: lowReservoirWarning))",
             "* bolusState: \(bolusState.rawValue)",
             "* bluetoothState: \(bluetoothState.rawValue)"
